@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+# Проверка согласованности кастомных файлов с репозиторием (не меняет файлы).
+# python3 check_install.py --path /путь/к/xiaozhi-esp32
+import argparse, os, sys
+HERE = os.path.dirname(os.path.abspath(__file__))
+KEY_LINES = {
+    "main/audio/engines/afe_audio_engine.cc": ["agc_mode = AFE_AGC_MODE_WEBRTC"],
+    "main/audio/codecs/es8311_audio_codec.cc": ["0xD7", "0xCB"],
+    "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc": ["FaceLcdDisplay", "IpCamera", "InitializeFaceStack"],
+    "main/CMakeLists.txt": ["face/face_engine.cc", '"face" "boards/common"', "esp_http_server"],
+    "main/face/face_engine.h": ["class FaceEngine", "class FaceLcdDisplay"],
+    "main/face/face_engine.cc": ["esp_lvgl_port.h"],
+    "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
+    "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills"],
+    "main/face/skill_launcher.cc": ["SendWakeWordDetected"],
+    "main/CMakeLists.txt": ["face/skill_launcher.cc"],
+}
+ap = argparse.ArgumentParser()
+ap.add_argument("--path", required=True)
+args = ap.parse_args()
+ok = True
+for f, keys in KEY_LINES.items():
+    p = os.path.join(args.path, f)
+    if not os.path.isfile(p):
+        print(f"[ОТСУТСТВУЕТ] {f}"); ok = False; continue
+    content = open(p).read()
+    for k in keys:
+        if k not in content:
+            print(f"[НЕ УСТАНОВЛЕНО] {f}: маркер «{k}» не найден"); ok = False
+print("Все маркеры на месте." if ok else "Есть проблемы — см. выше.")
+sys.exit(0 if ok else 1)

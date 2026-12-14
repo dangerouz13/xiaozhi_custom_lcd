@@ -1,0 +1,1138 @@
+// lcd_ui.cc — таскбар (погода / время / Wi-Fi / батарея) и четыре страницы
+// (глаза с перетаскиванием, радио, музыка с SD, скиллы) с листанием свайпом.
+// Обновление виджетов — из LVGL-таймера (обращения только из LVGL-потока).
+
+#include "lcd_ui.h"
+#include "device_state.h"
+#include "application.h"
+#include "face_engine.h"
+#include <esp_lvgl_port.h>
+#include "radio_player.h"
+#include "sd_music.h"
+#include "weather.h"
+#include "skill_launcher.h"
+
+#include <wifi_manager.h>
+#include <board.h>
+#include "settings.h"
+
+#include <time.h>
+#include <string>
+#include <cstring>
+#include <stdlib.h>
+#include <atomic>
+#include <esp_timer.h>
+#include <esp_log.h>
+
+#define TAG "LcdUI"
+
+namespace {
+
+constexpr int kW = 320;
+constexpr int kH = 240;
+constexpr int kTaskbarH = 26;
+constexpr int kStatusH = 24;
+constexpr int kPageH = kH - kTaskbarH - kStatusH;  // 190
+constexpr int kPageCount = 4;  // глаза, радио, музыка, скиллы
+
+// Пресеты фона: верхний и нижний цвет вертикального градиента
+const uint32_t kBgs[8][2] = {
+    {0x0B1020, 0x1B2A44},  // Синий
+    {0x05070D, 0x141E33},  // Космос
+    {0x1A0B2E, 0x3B1E54},  // Фиолет
+    {0x04120C, 0x0E3B2E},  // Изумруд
+    {0x2B0F1E, 0x6B2737},  // Закат
+    {0x141414, 0x2A2A2A},  // Графит
+    {0x04202E, 0x0E5C6E},  // Океан
+    {0x3A1C0E, 0x8A4A1E},  // Рассвет
+};
+
+lv_color_t Col(uint32_t v) { return lv_color_hex(v); }
+
+lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
+    lv_obj_t* l = lv_label_create(parent);
+    lv_obj_set_style_text_color(l, Col(color), 0);
+    lv_label_set_text(l, text);
+    return l;
+}
+
+lv_obj_t* NewBtn(lv_obj_t* parent, const char* text, int w, int h, lv_event_cb_t cb) {
+    lv_obj_t* b = lv_button_create(parent);
+    lv_obj_set_size(b, w, h);
+    lv_obj_t* l = lv_label_create(b);
+    lv_label_set_text(l, text);
+    lv_obj_center(l);
+    if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
+    lv_obj_add_event_cb(b, [](lv_event_t*) { LcdUiTouchMark(); }, LV_EVENT_CLICKED, nullptr);
+    return b;
+}
+
+lv_obj_t* NewSlider(lv_obj_t* parent, int x, int y, int w, int lo, int hi, int val,
+                    lv_event_cb_t cb) {
+    lv_obj_t* s = lv_slider_create(parent);
+    lv_obj_set_pos(s, x, y);
+    lv_obj_set_size(s, w, 16);
+    lv_slider_set_range(s, lo, hi);
+    lv_slider_set_value(s, val, LV_ANIM_OFF);
+    if (cb) lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, nullptr);
+    lv_obj_add_event_cb(s, [](lv_event_t*) { LcdUiTouchMark(); }, LV_EVENT_VALUE_CHANGED, nullptr);
+    return s;
+}
+
+int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+}  // namespace
+
+// ---------------- маркер «тач попал на наш UI» ----------------
+
+static std::atomic<uint32_t> g_last_ui_touch_ms{0};
+
+void LcdUiTouchMark() { g_last_ui_touch_ms.store((uint32_t)(esp_timer_get_time() / 1000)); }
+
+bool LcdUiTouchOnUi() {
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    return (now - g_last_ui_touch_ms.load()) < 350;
+}
+
+// ---------------- калибровка тача ----------------
+// Смещение тапа относительно рисунка (панель тача может физически не совпадать
+// с активной зоной дисплея). Настраивается из веб-интерфейса, хранится в NVS.
+static std::atomic<int> g_touch_dx{0};
+static std::atomic<int> g_touch_dy{0};
+static std::atomic<bool> g_touch_flipx{false};
+static std::atomic<bool> g_touch_flipy{false};
+static std::atomic<uint32_t> g_touch_test_until{0};
+static lv_obj_t* g_touch_marker = nullptr;   // перекрестие тест-режима
+static std::atomic<bool> g_touch_auto_pending{false};  // ждём тап по перекрестию
+static lv_obj_t* g_auto_ring = nullptr;      // кольцо автокалибровки
+static lv_obj_t* g_auto_h = nullptr;         // горизонтальная черта
+static lv_obj_t* g_auto_v = nullptr;         // вертикальная черта
+
+static void TouchSetCalib(int dx, int dy, bool fx, bool fy) {
+    g_touch_dx.store(ClampI(dx, -120, 120));
+    g_touch_dy.store(ClampI(dy, -120, 120));
+    g_touch_flipx.store(fx);
+    g_touch_flipy.store(fy);
+}
+
+void LcdUiTouchInitCalib() {
+    Settings s("touch", true);
+    TouchSetCalib((int)s.GetInt("dx", 0), (int)s.GetInt("dy", 0),
+                  s.GetBool("flipx", false), s.GetBool("flipy", false));
+}
+
+void LcdUiTouchSaveCalib(int dx, int dy, bool fx, bool fy) {
+    Settings s("touch", true);
+    s.SetInt("dx", ClampI(dx, -120, 120));
+    s.SetInt("dy", ClampI(dy, -120, 120));
+    s.SetBool("flipx", fx);
+    s.SetBool("flipy", fy);
+    TouchSetCalib(dx, dy, fx, fy);
+}
+
+void LcdUiTouchGetCalib(int& dx, int& dy, bool& flipx, bool& flipy) {
+    dx = g_touch_dx.load();
+    dy = g_touch_dy.load();
+    flipx = g_touch_flipx.load();
+    flipy = g_touch_flipy.load();
+}
+
+void LcdUiTouchApplyCalib(int& x, int& y) {
+    if (g_touch_flipx.load()) x = kW - 1 - x;
+    if (g_touch_flipy.load()) y = kH - 1 - y;
+    x = ClampI(x + g_touch_dx.load(), 0, kW - 1);
+    y = ClampI(y + g_touch_dy.load(), 0, kH - 1);
+}
+
+void LcdUiTouchShowMarker(int x, int y) {
+    // вызывается из read_cb LVGL (lock уже взят)
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    if (now >= g_touch_test_until.load()) {
+        if (g_touch_marker != nullptr) {
+            lv_obj_del(g_touch_marker);
+            g_touch_marker = nullptr;
+        }
+        return;
+    }
+    if (g_touch_marker == nullptr) {
+        g_touch_marker = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(g_touch_marker);
+        lv_obj_set_size(g_touch_marker, 26, 26);
+        lv_obj_set_style_border_color(g_touch_marker, Col(0xFFD23F), 0);
+        lv_obj_set_style_border_width(g_touch_marker, 2, 0);
+        lv_obj_set_style_radius(g_touch_marker, 13, 0);
+        lv_obj_set_style_bg_color(g_touch_marker, Col(0xFFD23F), 0);
+        lv_obj_set_style_bg_opa(g_touch_marker, LV_OPA_40, 0);
+        lv_obj_remove_flag(g_touch_marker, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(g_touch_marker, LV_OBJ_FLAG_SCROLLABLE);
+    }
+    lv_obj_set_pos(g_touch_marker, ClampI(x - 13, 0, kW - 26), ClampI(y - 13, 0, kH - 26));
+    lv_obj_move_foreground(g_touch_marker);
+}
+
+void LcdUiTouchTest(bool on) {
+    g_touch_test_until.store(on ? (uint32_t)(esp_timer_get_time() / 1000) + 15000 : 0);
+}
+
+// ---------------- автокалибровка по центру ----------------
+
+static void AutoMarkersDestroy() {
+    if (g_auto_h) { lv_obj_del(g_auto_h); g_auto_h = nullptr; }
+    if (g_auto_v) { lv_obj_del(g_auto_v); g_auto_v = nullptr; }
+    if (g_auto_ring) { lv_obj_del(g_auto_ring); g_auto_ring = nullptr; }
+}
+
+void LcdUiTouchAutoStart() {
+    g_touch_auto_pending.store(true);
+    lvgl_port_lock(3000);
+    AutoMarkersDestroy();
+    g_auto_ring = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(g_auto_ring);
+    lv_obj_set_size(g_auto_ring, 40, 40);
+    lv_obj_set_pos(g_auto_ring, kW / 2 - 20, kH / 2 - 20);
+    lv_obj_set_style_radius(g_auto_ring, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_color(g_auto_ring, Col(0xFF3B30), 0);
+    lv_obj_set_style_border_width(g_auto_ring, 3, 0);
+    lv_obj_set_style_bg_color(g_auto_ring, Col(0x000000), 0);
+    lv_obj_set_style_bg_opa(g_auto_ring, LV_OPA_TRANSP, 0);
+    lv_obj_remove_flag(g_auto_ring, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(g_auto_ring, LV_OBJ_FLAG_SCROLLABLE);
+
+    g_auto_h = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(g_auto_h);
+    lv_obj_set_size(g_auto_h, 70, 3);
+    lv_obj_set_pos(g_auto_h, kW / 2 - 35, kH / 2 - 1);
+    lv_obj_set_style_bg_color(g_auto_h, Col(0xFF3B30), 0);
+    lv_obj_set_style_bg_opa(g_auto_h, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_auto_h, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(g_auto_h, LV_OBJ_FLAG_SCROLLABLE);
+
+    g_auto_v = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(g_auto_v);
+    lv_obj_set_size(g_auto_v, 3, 70);
+    lv_obj_set_pos(g_auto_v, kW / 2 - 1, kH / 2 - 35);
+    lv_obj_set_style_bg_color(g_auto_v, Col(0xFF3B30), 0);
+    lv_obj_set_style_bg_opa(g_auto_v, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(g_auto_v, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(g_auto_v, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_move_foreground(g_auto_ring);
+    lv_obj_move_foreground(g_auto_h);
+    lv_obj_move_foreground(g_auto_v);
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "touch auto-calib: waiting for tap in center");
+}
+
+bool LcdUiTouchAutoPending() { return g_touch_auto_pending.load(); }
+
+void LcdUiTouchAutoDone(int mx, int my) {
+    int dx = ClampI(kW / 2 - mx, -120, 120);
+    int dy = ClampI(kH / 2 - my, -120, 120);
+    // флипы сбрасываем: тап в центре задают только смещение
+    LcdUiTouchSaveCalib(dx, dy, false, false);
+    g_touch_auto_pending.store(false);
+    lvgl_port_lock(3000);
+    AutoMarkersDestroy();
+    lvgl_port_unlock();
+    ESP_LOGI(TAG, "touch auto-calib done: dx=%d dy=%d", dx, dy);
+}
+
+LcdUI& LcdUI::GetInstance() {
+    static LcdUI inst;
+    return inst;
+}
+
+const char* LcdUI::BackgroundName(int preset) {
+    static const char* kNames[8] = {"Синий", "Космос", "Фиолет", "Изумруд",
+                                    "Закат", "Графит", "Океан", "Рассвет"};
+    preset = ClampI(preset, 0, 7);
+    return kNames[preset];
+}
+
+// ---------------- постройка ----------------
+
+void LcdUI::Start(lv_obj_t* screen, lv_obj_t* emoji_label, lv_obj_t* emoji_image) {
+    if (screen_ != nullptr) return;
+    screen_ = screen;
+    {
+        Settings s("face", true);
+        bg_preset_ = (uint8_t)ClampI((int)s.GetInt("bg", 0), 0, 7);
+    }
+
+    LcdUiTouchInitCalib();
+    BuildTaskbar(screen);
+    BuildPages(screen);
+    FaceEngine::GetInstance().Attach(tiles_[0], emoji_label, emoji_image);
+    // «Погода вместо глаз»: если движок подавлен — рисуем анимированную сцену.
+    // Сцена создаётся ДО погодной карточки, чтобы карточка (текст погоды)
+    // была поверх сцены, а не под её фоном.
+    if (FaceEngine::GetInstance().IsSuppressed()) {
+        BuildWeatherScene(tiles_[0]);
+    }
+    BuildEyesPage(tiles_[0]);
+    BuildRadioPage(tiles_[1]);
+    BuildMusicPage(tiles_[2]);
+    BuildSkillPage(tiles_[3]);
+    ApplyBackground();
+    UpdateDots();
+
+    // Перетаскивание глаз пальцем. SCROLL_CHAIN не глушим: тогда горизонтальный
+    // свайп по глазам перехватывается пейджером (страницы листаются), а вертикальный
+    // свайп по глазам двигает сами глаза (скролла по вертикали нет).
+    lv_obj_t* canvas = FaceEngine::GetInstance().GetCanvas();
+    if (canvas != nullptr) {
+        lv_obj_add_event_cb(canvas, CanvasEvtCb, LV_EVENT_PRESSED, this);
+        lv_obj_add_event_cb(canvas, CanvasEvtCb, LV_EVENT_PRESSING, this);
+        lv_obj_add_event_cb(canvas, CanvasEvtCb, LV_EVENT_RELEASED, this);
+        lv_obj_add_event_cb(canvas, CanvasEvtCb, LV_EVENT_PRESS_LOST, this);
+        lv_obj_add_event_cb(canvas, [](lv_event_t*) { LcdUiTouchMark(); },
+                            LV_EVENT_CLICKED, nullptr);
+    }
+
+    timer_ = lv_timer_create(TimerCb, 1000, this);
+    state_timer_ = lv_timer_create(StateTimerCb, 300, this);
+    TimerCb(timer_);  // мгновенное первое обновление
+}
+
+void LcdUI::BuildTaskbar(lv_obj_t* parent) {
+    lv_obj_t* tb = lv_obj_create(parent);
+    lv_obj_remove_style_all(tb);
+    lv_obj_set_size(tb, kW, kTaskbarH);
+    lv_obj_set_pos(tb, 0, 0);
+    lv_obj_set_style_bg_color(tb, Col(0x0E1520), 0);
+    lv_obj_set_style_bg_opa(tb, LV_OPA_COVER, 0);
+
+    lbl_time_ = NewLabel(tb, "--:--", 0xFFFFFF);
+    lv_obj_align(lbl_time_, LV_ALIGN_CENTER, 0, 0);
+
+    // индикатор состояния ассистента: «Слушаю»/«Говорю» слева от часов
+    lbl_state_ = NewLabel(tb, "", 0x2BE864);
+    lv_obj_align(lbl_state_, LV_ALIGN_LEFT_MID, 34, 0);
+    lv_obj_set_width(lbl_state_, 104);
+    lv_label_set_long_mode(lbl_state_, LV_LABEL_LONG_DOT);
+
+    // полоски уровня Wi-Fi
+    lv_obj_t* wc = lv_obj_create(tb);
+    lv_obj_remove_style_all(wc);
+    lv_obj_set_size(wc, 22, 14);
+    lv_obj_align(wc, LV_ALIGN_LEFT_MID, 6, 0);
+    for (int i = 0; i < 4; ++i) {
+        wifi_bars_[i] = lv_obj_create(wc);
+        lv_obj_remove_style_all(wifi_bars_[i]);
+        lv_obj_set_size(wifi_bars_[i], 4, 4 + i * 3);
+        lv_obj_set_pos(wifi_bars_[i], i * 5, 14 - (4 + i * 3));
+        lv_obj_set_style_bg_opa(wifi_bars_[i], LV_OPA_20, 0);
+    }
+
+    bar_batt_ = lv_bar_create(tb);
+    lv_obj_set_size(bar_batt_, 26, 8);
+    lv_obj_align(bar_batt_, LV_ALIGN_RIGHT_MID, -46, 0);
+    lv_bar_set_range(bar_batt_, 0, 100);
+    lv_bar_set_value(bar_batt_, 0, LV_ANIM_OFF);
+
+    lbl_batt_ = NewLabel(tb, "--", 0xFFFFFF);
+    lv_obj_align(lbl_batt_, LV_ALIGN_RIGHT_MID, -4, 0);
+}
+
+void LcdUI::BuildPages(lv_obj_t* parent) {
+    pager_ = lv_obj_create(parent);
+    lv_obj_remove_style_all(pager_);
+    lv_obj_set_size(pager_, kW, kPageH);
+    lv_obj_set_pos(pager_, 0, kTaskbarH);
+    lv_obj_set_flex_flow(pager_, LV_FLEX_FLOW_ROW);
+    lv_obj_set_scrollbar_mode(pager_, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scroll_dir(pager_, LV_DIR_HOR);
+    lv_obj_set_scroll_snap_x(pager_, LV_SCROLL_SNAP_CENTER);
+#ifdef LV_OBJ_FLAG_SCROLL_ONE
+    lv_obj_add_flag(pager_, LV_OBJ_FLAG_SCROLL_ONE);
+#endif
+    lv_obj_add_event_cb(
+        pager_,
+        [](lv_event_t* e) {
+            auto* ui = static_cast<LcdUI*>(lv_event_get_user_data(e));
+            if (!ui) return;
+            int x = (int)lv_obj_get_scroll_x(ui->pager_);
+            ui->page_ = ClampI((x + kW / 2) / kW, 0, kPageCount - 1);
+            ui->UpdateDots();
+            if (ui->page_ == 2) SdMusic::GetInstance().ScanAsync();
+        },
+        LV_EVENT_SCROLL_END, this);
+
+    for (int i = 0; i < kPageCount; ++i) {
+        tiles_[i] = lv_obj_create(pager_);
+        lv_obj_remove_style_all(tiles_[i]);
+        lv_obj_set_size(tiles_[i], kW, kPageH);
+        lv_obj_set_scroll_dir(tiles_[i], LV_DIR_HOR);
+
+        dots_[i] = lv_obj_create(parent);
+        lv_obj_remove_style_all(dots_[i]);
+        lv_obj_set_size(dots_[i], 8, 8);
+        lv_obj_set_style_radius(dots_[i], 4, 0);
+        lv_obj_set_style_bg_opa(dots_[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_color(dots_[i], Col(0x556077), 0);
+        // центрируем row точек относительно ширины экрана
+        lv_obj_align(dots_[i], LV_ALIGN_BOTTOM_MID,
+                     (i * 16) - ((kPageCount - 1) * 16) / 2, -kStatusH - 2);
+        lv_obj_add_event_cb(dots_[i], DotCb, LV_EVENT_CLICKED, this);
+    }
+}
+
+
+// ---------------- анимированная погода (страница 0) ----------------
+
+static constexpr int kSceneKindsCount = 7;
+
+// Категория погоды для сцены: 0 ясный день, 1 ясная ночь, 2 облака,
+// 3 дождь, 4 снег, 5 гроза, 6 туман
+static int SceneKind(int code) {
+    if (code == 0) {
+        time_t now = time(nullptr);
+        struct tm lt; localtime_r(&now, &lt);
+        bool night = lt.tm_hour >= 21 || lt.tm_hour < 6;
+        return night ? 1 : 0;
+    }
+    if (code == 45 || code == 48) return 6;
+    if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 3;
+    if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 4;
+    if (code >= 95 && code <= 99) return 5;
+    return 2;
+}
+
+static const char* SceneDesc(int kind) {
+    switch (kind) {
+        case 0: return "Ясно";
+        case 1: return "Ясная ночь";
+        case 2: return "Облачно";
+        case 3: return "Дождь";
+        case 4: return "Снег";
+        case 5: return "Гроза";
+        case 6: return "Туман";
+    }
+    return "";
+}
+
+static lv_obj_t* SceneCircle(lv_obj_t* parent, int x, int y, int d, uint32_t color, int opa) {
+    lv_obj_t* c = lv_obj_create(parent);
+    lv_obj_remove_style_all(c);
+    lv_obj_set_size(c, d, d);
+    lv_obj_set_pos(c, x, y);
+    lv_obj_set_style_radius(c, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(c, Col(color), 0);
+    lv_obj_set_style_bg_opa(c, opa, 0);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    return c;
+}
+
+// exec-callbacks совместимых сигнатур для lv_anim
+static void SceneSetOpaCb(void* var, int32_t v) { lv_obj_set_style_bg_opa((lv_obj_t*)var, v, 0); }
+static void SceneSetXCb(void* var, int32_t v) { lv_obj_set_x((lv_obj_t*)var, v); }
+static void SceneSetYCb(void* var, int32_t v) { lv_obj_set_y((lv_obj_t*)var, v); }
+
+static void SceneBuildSun(lv_obj_t* area, int cx, int cy) {
+    lv_obj_t* halo = SceneCircle(area, cx - 34, cy - 34, 68, 0xFFD66B, 90);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, halo);
+    lv_anim_set_exec_cb(&a, SceneSetOpaCb);
+    lv_anim_set_values(&a, 40, 150);
+    lv_anim_set_time(&a, 2200);
+    lv_anim_set_playback_time(&a, 2200);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&a);
+    SceneCircle(area, cx - 22, cy - 22, 44, 0xFFC84D, LV_OPA_COVER);
+}
+
+static void SceneBuildMoon(lv_obj_t* area, int cx, int cy) {
+    SceneCircle(area, cx - 20, cy - 20, 40, 0xEAEFF7, LV_OPA_COVER);
+    SceneCircle(area, cx - 4, cy - 30, 34, 0x1B2436, LV_OPA_COVER);  // «тень» — серп
+}
+
+static void SceneBuildCloud(lv_obj_t* area, int cx, int cy, uint32_t color, int opa) {
+    lv_obj_t* cl = lv_obj_create(area);
+    lv_obj_remove_style_all(cl);
+    lv_obj_set_size(cl, 120, 70);
+    lv_obj_set_pos(cl, cx - 60, cy - 40);
+    lv_obj_remove_flag(cl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(cl, LV_OBJ_FLAG_SCROLLABLE);
+    SceneCircle(cl, 14, 18, 36, color, opa);
+    SceneCircle(cl, 40, 6, 46, color, opa);
+    SceneCircle(cl, 68, 20, 34, color, opa);
+    lv_obj_t* base = lv_obj_create(cl);
+    lv_obj_remove_style_all(base);
+    lv_obj_set_size(base, 88, 30);
+    lv_obj_set_pos(base, 12, 34);
+    lv_obj_set_style_radius(base, 15, 0);
+    lv_obj_set_style_bg_color(base, Col(color), 0);
+    lv_obj_set_style_bg_opa(base, opa, 0);
+    lv_obj_remove_flag(base, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(base, LV_OBJ_FLAG_SCROLLABLE);
+    lv_anim_t m;
+    lv_anim_init(&m);
+    lv_anim_set_var(&m, cl);
+    lv_anim_set_exec_cb(&m, SceneSetXCb);
+    lv_anim_set_values(&m, cx - 60, cx - 48);
+    lv_anim_set_time(&m, 4200);
+    lv_anim_set_playback_time(&m, 4200);
+    lv_anim_set_repeat_count(&m, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&m);
+}
+
+static void SceneBuildFalling(lv_obj_t* area, bool snow) {
+    int cx = 160, top = 88, bottom = 142;
+    for (int i = 0; i < (snow ? 8 : 6); ++i) {
+        int x = cx - 80 + i * 26 + (i % 3) * 7;
+        lv_obj_t* d;
+        if (snow) {
+            d = SceneCircle(area, x - 2, top, 5, 0xF2F7FF, LV_OPA_COVER);
+        } else {
+            d = lv_obj_create(area);
+            lv_obj_remove_style_all(d);
+            lv_obj_set_size(d, 2, 12);
+            lv_obj_set_pos(d, x, top);
+            lv_obj_set_style_radius(d, 2, 0);
+            lv_obj_set_style_bg_color(d, Col(0x7FD3FF), 0);
+            lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(d, LV_OBJ_FLAG_SCROLLABLE);
+        }
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, d);
+        lv_anim_set_exec_cb(&a, SceneSetYCb);
+        lv_anim_set_values(&a, top, bottom);
+        lv_anim_set_time(&a, snow ? 3200 + (i % 4) * 700 : 900 + (i % 4) * 250);
+        lv_anim_set_delay(&a, i * (snow ? 900 : 220));
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_start(&a);
+        if (!snow) {
+            lv_anim_t f;
+            lv_anim_init(&f);
+            lv_anim_set_var(&f, d);
+            lv_anim_set_exec_cb(&f, SceneSetOpaCb);
+            lv_anim_set_values(&f, LV_OPA_COVER, LV_OPA_TRANSP);
+            lv_anim_set_time(&f, 900 + (i % 4) * 250);
+            lv_anim_set_delay(&f, i * 220);
+            lv_anim_set_repeat_count(&f, LV_ANIM_REPEAT_INFINITE);
+            lv_anim_start(&f);
+        }
+    }
+}
+
+static void SceneBuildStars(lv_obj_t* area) {
+    static const int xs[7] = {34, 78, 128, 196, 236, 282, 308};
+    static const int ys[7] = {12, 34, 8, 40, 16, 36, 10};
+    for (int i = 0; i < 7; ++i) {
+        lv_obj_t* s = SceneCircle(area, xs[i], ys[i], 4, 0xFFFFFF, 200);
+        lv_anim_t a;
+        lv_anim_init(&a);
+        lv_anim_set_var(&a, s);
+        lv_anim_set_exec_cb(&a, SceneSetOpaCb);
+        lv_anim_set_values(&a, 40, 230);
+        lv_anim_set_time(&a, 1200 + (i % 3) * 700);
+        lv_anim_set_playback_time(&a, 1200 + (i % 3) * 700);
+        lv_anim_set_delay(&a, i * 260);
+        lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+        lv_anim_start(&a);
+    }
+}
+
+static void SceneBuildBolt(lv_obj_t* area) {
+    lv_obj_t* b = lv_obj_create(area);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 5, 34);
+    lv_obj_set_pos(b, 176, 78);
+    lv_obj_set_style_bg_color(b, Col(0xFFD23F), 0);
+    lv_obj_set_style_radius(b, 2, 0);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+    lv_anim_t a;
+    lv_anim_init(&a);
+    lv_anim_set_var(&a, b);
+    lv_anim_set_exec_cb(&a, SceneSetOpaCb);
+    lv_anim_set_values(&a, LV_OPA_TRANSP, LV_OPA_COVER);
+    lv_anim_set_time(&a, 140);
+    lv_anim_set_delay(&a, 1800 + (uint32_t)(esp_timer_get_time() % 2000));
+    lv_anim_set_playback_time(&a, 240);
+    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&a);
+}
+
+static const uint32_t kSceneBg[kSceneKindsCount][2] = {
+    {0x14243E, 0x2C4F7C},  // ясный день
+    {0x060B18, 0x14243E},  // ясная ночь
+    {0x101A28, 0x25313F},  // облака
+    {0x0B1420, 0x1E3448},  // дождь
+    {0x141E2C, 0x2A3444},  // снег
+    {0x080614, 0x241A34},  // гроза
+    {0x1A1E24, 0x2E3238},  // туман
+};
+
+void LcdUI::BuildWeatherScene(lv_obj_t* tile) {
+    if (scene_area_ != nullptr) return;
+    scene_area_ = lv_obj_create(tile);
+    lv_obj_remove_style_all(scene_area_);
+    lv_obj_set_size(scene_area_, kW, kPageH);
+    lv_obj_set_pos(scene_area_, 0, 0);
+    lv_obj_remove_flag(scene_area_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(scene_area_, LV_OBJ_FLAG_SCROLLABLE);
+
+    lbl_big_clock_ = NewLabel(scene_area_, "", 0xFFFFFF);
+    lv_obj_align(lbl_big_clock_, LV_ALIGN_TOP_MID, 0, 8);
+#if LV_FONT_MONTSERRAT_28
+    lv_obj_set_style_text_font(lbl_big_clock_, &lv_font_montserrat_28, 0);
+#endif
+
+    lbl_scene_desc_ = NewLabel(scene_area_, "", 0xBFC9D9);
+    lv_obj_align(lbl_scene_desc_, LV_ALIGN_TOP_MID, 0, 44);
+
+    scene_kind_ = -1;
+    RebuildScene(SceneKind(Weather::GetInstance().Get().code));
+}
+
+void LcdUI::RebuildScene(int kind) {
+    if (scene_area_ == nullptr) return;
+    kind = ClampI(kind, 0, kSceneKindsCount - 1);
+    if (kind == scene_kind_) return;
+    scene_kind_ = kind;
+
+    // очистить анимированный слой (часы и подпись — отдельные дети, их сохраняем)
+    while (true) {
+        bool found = false;
+        uint32_t cnt = lv_obj_get_child_cnt(scene_area_);
+        for (uint32_t i = 0; i < cnt; ++i) {
+            lv_obj_t* ch = lv_obj_get_child(scene_area_, i);
+            if (ch != lbl_big_clock_ && ch != lbl_scene_desc_) {
+                lv_obj_del(ch);
+                found = true;
+                break;
+            }
+        }
+        if (!found) break;
+    }
+
+    lv_obj_set_style_bg_color(scene_area_, Col(kSceneBg[kind][0]), 0);
+    lv_obj_set_style_bg_grad_color(scene_area_, Col(kSceneBg[kind][1]), 0);
+    lv_obj_set_style_bg_opa(scene_area_, LV_OPA_COVER, 0);
+    if (lbl_scene_desc_) lv_label_set_text(lbl_scene_desc_, SceneDesc(kind));
+
+    switch (kind) {
+        case 0: SceneBuildSun(scene_area_, 160, 104); break;
+        case 1: SceneBuildStars(scene_area_); SceneBuildMoon(scene_area_, 160, 100); break;
+        case 2: SceneBuildCloud(scene_area_, 150, 86, 0xC7D2E2, 210); break;
+        case 3: SceneBuildCloud(scene_area_, 150, 74, 0x9FB0C6, 220);
+                SceneBuildFalling(scene_area_, false); break;
+        case 4: SceneBuildCloud(scene_area_, 150, 74, 0xB9C4D4, 210);
+                SceneBuildFalling(scene_area_, true); break;
+        case 5: SceneBuildCloud(scene_area_, 150, 74, 0x6C7686, 230);
+                SceneBuildFalling(scene_area_, false); SceneBuildBolt(scene_area_); break;
+        case 6: SceneBuildCloud(scene_area_, 150, 74, 0x8A93A0, 140);
+                SceneBuildFalling(scene_area_, false); break;
+    }
+}
+
+void LcdUI::SetFaceSuppressed(bool on) {
+    FaceEngine::GetInstance().SetSuppressed(on);
+    lvgl_port_lock(3000);
+    if (on) {
+        if (scene_area_ == nullptr && tiles_[0] != nullptr) BuildWeatherScene(tiles_[0]);
+    } else if (scene_area_ != nullptr) {
+        // удаляем сцену целиком, чтобы от «шва» с фоном не оставалось полосок
+        lv_obj_del(scene_area_);
+        scene_area_ = nullptr;
+        lbl_big_clock_ = nullptr;
+        lbl_scene_desc_ = nullptr;
+        scene_kind_ = -1;
+    }
+    lvgl_port_unlock();
+}
+
+
+void LcdUI::BuildEyesPage(lv_obj_t* tile) {
+    // Погода на полупрозрачной тёмной подложке: читаемо на любом фоне
+    // и всегда поверх глаз.
+    weather_card_ = lv_obj_create(tile);
+    lv_obj_remove_style_all(weather_card_);
+    lv_obj_set_size(weather_card_, kW - 24, 66);
+    lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, -3);
+    lv_obj_set_style_bg_color(weather_card_, Col(0x0A0E14), 0);
+    lv_obj_set_style_bg_opa(weather_card_, LV_OPA_60, 0);
+    lv_obj_set_style_radius(weather_card_, 10, 0);
+    lv_obj_add_event_cb(weather_card_, [](lv_event_t*) { LcdUiTouchMark(); },
+                        LV_EVENT_CLICKED, nullptr);
+
+    lbl_weather_ = lv_label_create(weather_card_);
+    lv_obj_set_style_text_color(lbl_weather_, Col(0xFFFFFF), 0);
+    lv_obj_set_style_text_align(lbl_weather_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(lbl_weather_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(lbl_weather_, kW - 40);
+    lv_label_set_text(lbl_weather_, "");
+    lv_obj_center(lbl_weather_);
+}
+
+void LcdUI::BuildRadioPage(lv_obj_t* tile) {
+    lv_obj_t* title = NewLabel(tile, "РАДИО", 0x8A93A6);
+    lv_obj_set_pos(title, 8, 6);
+
+    // станция — крупно и по центру, как в плейере
+    lbl_radio_state_ = NewLabel(tile, "Остановлено", 0xFFFFFF);
+    lv_obj_set_pos(lbl_radio_state_, 8, 34);
+    lv_obj_set_width(lbl_radio_state_, kW - 16);
+    lv_label_set_long_mode(lbl_radio_state_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(lbl_radio_state_, LV_TEXT_ALIGN_CENTER, 0);
+
+    // крупные кнопки по центру (Winamp-стиль): предыдущая / старт-стоп / следующая
+    lv_obj_t* btn_prev = NewBtn(tile, "<", 60, 40, RadioPrevCb);
+    lv_obj_set_pos(btn_prev, 40, 70);
+    btn_radio_play_ = NewBtn(tile, "PLAY", 104, 40, RadioPlayCb);
+    lv_obj_set_pos(btn_radio_play_, 108, 70);
+    lv_obj_t* btn_next = NewBtn(tile, ">", 60, 40, RadioNextCb);
+    lv_obj_set_pos(btn_next, 220, 70);
+
+    // громкость — общий уровень для радио и музыки
+    slider_radio_vol_ = NewSlider(tile, 32, 132, kW - 64, 0, 100, 80, RadioVolCb);
+}
+
+// ---------------- страница скиллов ----------------
+// Кнопки запускают серверные быстрые скиллы (xiaozhi-server) так же, как это
+// делает голос: фраза уходит на сервер «распознанной». Фразы совпадают с
+// роутингом моста fast_skills_bridge (радио/волна/музыка/сказки/погода/новости,
+// «стоп» — кросс-стоп всех играющих скиллов).
+static const SkillDef kSkills[] = {
+    {"Радио",    "включи радио"},
+    {"Волна",    "включи мою волну"},
+    {"Музыка",   "включи музыку"},
+    {"Сказки",   "расскажи сказку"},
+    {"Погода",   "какая погода"},
+    {"Новости",  "что нового"},
+    // фраза «стоп» живёт в SkillLauncher::StopAll() — здесь только подпись
+    {"Стоп",     ""},
+};
+
+void LcdUI::SkillBtnCb(lv_event_t* e) {
+    lv_obj_t* btn = lv_event_get_target(e);
+    if (!btn) return;
+    LcdUiTouchMark();  // не дублируем штатную реакцию платы на тап
+    if (auto* def = static_cast<const SkillDef*>(lv_obj_get_user_data(btn))) {
+        // «Стоп» — отдельный путь: фраза кросс-стопа в SkillLauncher::StopAll()
+        if (strcmp(def->label, "Стоп") == 0) {
+            SkillLauncher::StopAll();
+        } else {
+            SkillLauncher::Launch(*def);
+        }
+    }
+}
+
+void LcdUI::BuildSkillPage(lv_obj_t* tile) {
+    lv_obj_t* title = NewLabel(tile, "СКИЛЛЫ", 0xCBA24A);
+    lv_obj_set_pos(title, 8, 6);
+
+    const int cols = 3;
+    const int bw = 94, bh = 42, gx = 11, gy = 6;
+    const int rows = (int)(sizeof(kSkills) / sizeof(kSkills[0]) + cols - 1) / cols;
+    const int x0 = (kW - (cols * bw + (cols - 1) * gx)) / 2;
+    const int y0 = 30;
+    const int n = (int)(sizeof(kSkills) / sizeof(kSkills[0]));
+    for (int i = 0; i < n; ++i) {
+        int r = i / cols, c = i % cols;
+        lv_obj_t* b = NewBtn(tile, kSkills[i].label, bw, bh, SkillBtnCb);
+        lv_obj_set_user_data(b, (void*)&kSkills[i]);
+        lv_obj_set_pos(b, x0 + c * (bw + gx), y0 + r * (bh + gy));
+        // «Стоп» — красная, чтобы не перепутать с запуском
+        if (strcmp(kSkills[i].label, "Стоп") == 0) {
+            lv_obj_set_style_bg_color(b, Col(0x8A2A2A), LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
+        }
+    }
+    // Подложка-подсказка внизу: кнопки дублируют голосовые команды
+    lv_obj_t* hint = NewLabel(tile, "кнопки = голосовые команды", 0x6B7488);
+    int last_row_bottom = y0 + (rows - 1) * (bh + gy) + bh;
+    lv_obj_set_pos(hint, x0, last_row_bottom + 4);
+}
+
+void LcdUI::BuildMusicPage(lv_obj_t* tile) {
+    // «винамповский» стиль: тёмный фон задаёт ApplyBackground, текст — зелёный LCD
+    lv_obj_t* title = NewLabel(tile, "МУЗЫКА", 0x1E7A43);
+    lv_obj_set_pos(title, 8, 6);
+
+    lbl_music_title_ = NewLabel(tile, "Нет трека", 0x2BE864);
+    lv_obj_set_pos(lbl_music_title_, 8, 28);
+    lv_obj_set_width(lbl_music_title_, kW - 16);
+    lv_label_set_long_mode(lbl_music_title_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(lbl_music_title_, LV_TEXT_ALIGN_CENTER, 0);
+
+    lbl_music_time_ = NewLabel(tile, "00:00 / 00:00", 0x2BE864);
+    lv_obj_set_pos(lbl_music_time_, 8, 50);
+    lv_obj_set_style_text_align(lbl_music_time_, LV_TEXT_ALIGN_CENTER, 0);
+
+    slider_music_pos_ = NewSlider(tile, 12, 74, kW - 24, 0, 1000, 0, MusicPosCb);
+    lv_obj_set_style_bg_color(slider_music_pos_, Col(0x0B2E17), 0);
+    lv_obj_set_style_bg_color(slider_music_pos_, Col(0x2BE864), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(slider_music_pos_, Col(0x57F593), LV_PART_KNOB);
+
+    // громкость — общий уровень для радио и музыки
+    slider_music_vol_ = NewSlider(tile, 12, 98, kW - 24, 0, 100, 80, MusicVolCb);
+
+    // крупные кнопки по центру: предыдущий / старт-пауза / следующий
+    lv_obj_t* btn_prev = NewBtn(tile, "<", 60, 40, MusicPrevCb);
+    lv_obj_set_pos(btn_prev, 40, 122);
+    btn_music_play_ = NewBtn(tile, "PLAY", 104, 40, MusicToggleCb);
+    lv_obj_set_pos(btn_music_play_, 108, 122);
+    lv_obj_t* btn_next = NewBtn(tile, ">", 60, 40, MusicNextCb);
+    lv_obj_set_pos(btn_next, 220, 122);
+
+    // второй ряд: стоп, перемотка на ±10 с и режимы плейлиста
+    lv_obj_t* r1 = lv_obj_create(tile);
+    lv_obj_remove_style_all(r1);
+    lv_obj_set_size(r1, kW - 16, 26);
+    lv_obj_set_pos(r1, 8, 163);
+    lv_obj_set_flex_flow(r1, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(r1, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
+    NewBtn(r1, "X", 44, 26, MusicStopCb);
+    lv_obj_t* b_back10 = NewBtn(r1, "-10s", 52, 26, nullptr);
+    lv_obj_add_event_cb(b_back10, MusicSeekCb, LV_EVENT_CLICKED, (void*)(intptr_t)-10);
+    lv_obj_t* b_fwd10 = NewBtn(r1, "+10s", 52, 26, nullptr);
+    lv_obj_add_event_cb(b_fwd10, MusicSeekCb, LV_EVENT_CLICKED, (void*)(intptr_t)10);
+    btn_shuf_ = NewBtn(r1, "S", 44, 26, MusicShufCb);
+    btn_rep_ = NewBtn(r1, "R", 44, 26, MusicRepCb);
+}
+
+// ---------------- индикатор состояния ассистента ----------------
+
+void LcdUI::StateTimerCb(lv_timer_t* t) {
+    auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
+    if (!ui || ui->lbl_state_ == nullptr) return;
+    DeviceState st = Application::GetInstance().GetDeviceState();
+    const char* txt = "";
+    uint32_t col = 0x2BE864;
+    switch (st) {
+        case kDeviceStateListening:
+            txt = "Слушаю"; col = 0x2BE864; break;
+        case kDeviceStateSpeaking:
+            txt = "Говорю"; col = 0x4DA8FF; break;
+        case kDeviceStateConnecting:
+            txt = "Связь"; col = 0xFFD23F; break;
+        case kDeviceStateActivating:
+            txt = "Активация"; col = 0xFFD23F; break;
+        case kDeviceStateUpgrading:
+            txt = "Обновление"; col = 0xFFD23F; break;
+        default:
+            txt = ""; break;
+    }
+    const char* cur = lv_label_get_text(ui->lbl_state_);
+    bool changed = (cur == nullptr) || (std::strcmp(cur, txt) != 0);
+    if (changed) {
+        lv_label_set_text(ui->lbl_state_, txt);
+        lv_obj_set_style_text_color(ui->lbl_state_, Col(col), 0);
+    }
+}
+
+// ---------------- фон и страницы ----------------
+
+void LcdUI::SetBackground(int preset) {
+    bg_preset_ = (uint8_t)ClampI(preset, 0, 7);
+    Settings s("face", true);
+    s.SetInt("bg", bg_preset_);
+    ApplyBackground();
+}
+
+void LcdUI::ApplyBackground() {
+    if (screen_ == nullptr) return;
+    uint32_t c1 = kBgs[bg_preset_][0], c2 = kBgs[bg_preset_][1];
+    // высота страниц (26+190) меньше высоты дисплея (240): снизу оставалась
+    // полоса ~24 px с дефолтным серым фоном LVGL. Красим весь экран верхним
+    // цветом пресета — полоса уходит.
+    lv_obj_set_style_bg_color(screen_, Col(c1), 0);
+    lv_obj_set_style_bg_opa(screen_, LV_OPA_COVER, 0);
+    for (int i = 0; i < kPageCount; ++i) {
+        if (!tiles_[i]) continue;
+        lv_obj_set_style_bg_color(tiles_[i], Col(c1), 0);
+        lv_obj_set_style_bg_grad_color(tiles_[i], Col(c2), 0);
+        lv_obj_set_style_bg_grad_dir(tiles_[i], LV_GRAD_DIR_VER, 0);
+        lv_obj_set_style_bg_opa(tiles_[i], LV_OPA_COVER, 0);
+    }
+}
+
+void LcdUI::GoToPage(int idx) {
+    page_ = ClampI(idx, 0, kPageCount - 1);
+    if (pager_) lv_obj_scroll_to_view(tiles_[page_], LV_ANIM_ON);
+    UpdateDots();
+}
+
+void LcdUI::UpdateDots() {
+    for (int i = 0; i < kPageCount; ++i) {
+        if (!dots_[i]) continue;
+        lv_obj_set_style_bg_color(dots_[i], Col(i == page_ ? 0xFFFFFF : 0x556077), 0);
+    }
+}
+
+// ---------------- перетаскивание глаз ----------------
+
+void LcdUI::CanvasEvtCb(lv_event_t* e) {
+    auto* ui = static_cast<LcdUI*>(lv_event_get_user_data(e));
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_indev_t* indev = lv_indev_get_act();
+    if (!ui || !indev) return;
+    lv_point_t p;
+    lv_indev_get_point(indev, &p);
+    if (code == LV_EVENT_PRESSED) {
+        ui->drag_last_x_ = p.x;
+        ui->drag_last_y_ = p.y;
+        FaceEngine::GetInstance().GetCanvasPos(ui->press_base_x_, ui->press_base_y_);
+        ui->press_active_ = true;
+        FaceEngine::GetInstance().SetSuppressFollow(true);
+    } else if (code == LV_EVENT_PRESSING) {
+        if (ui->drag_last_x_ >= 0 && ui->press_active_) {
+            int dx = p.x - ui->drag_last_x_;
+            int dy = p.y - ui->drag_last_y_;
+            // Вертикальная составляющая преобладает — двигаем глаза.
+            // Горизонтальный свайп не трогаем: его заберёт пейджер страниц.
+            if (abs(dy) > abs(dx)) {
+                FaceEngine::GetInstance().MoveEyes(dx, dy, false);
+            }
+        }
+        ui->drag_last_x_ = p.x;
+        ui->drag_last_y_ = p.y;
+    } else if (code == LV_EVENT_RELEASED) {
+        ui->drag_last_x_ = -1;
+        ui->press_active_ = false;
+        FaceEngine::GetInstance().SetSuppressFollow(false);
+        FaceEngine::GetInstance().MoveEyes(0, 0, true);  // сохранить позицию в NVS
+    } else if (code == LV_EVENT_PRESS_LOST) {
+        // Ушло в скролл страниц — возвращаем глаза, куда было, и ничего не сохраняем
+        ui->drag_last_x_ = -1;
+        if (ui->press_active_) {
+            FaceEngine::GetInstance().SetSuppressFollow(false);
+            FaceEngine::GetInstance().SetCanvasPos(ui->press_base_x_, ui->press_base_y_);
+            ui->press_active_ = false;
+        }
+    }
+}
+
+void LcdUI::DotCb(lv_event_t* e) {
+    auto* ui = static_cast<LcdUI*>(lv_event_get_user_data(e));
+    if (!ui) return;
+    LcdUiTouchMark();
+    for (int i = 0; i < kPageCount; ++i) {
+        if (ui->dots_[i] == lv_event_get_target(e)) ui->GoToPage(i);
+    }
+}
+
+// ---------------- радио ----------------
+
+void LcdUI::RadioPlayCb(lv_event_t* e) {
+    auto& r = RadioPlayer::GetInstance();
+    if (r.IsPlaying()) r.Stop();
+    else {
+        int idx = r.CurrentIndex();
+        if (idx < 0) idx = 0;
+        r.Play(idx);
+    }
+}
+
+void LcdUI::RadioPrevCb(lv_event_t* e) {
+    auto& r = RadioPlayer::GetInstance();
+    int n = (int)r.GetStations().size();
+    if (n <= 0) return;
+    int idx = r.CurrentIndex() - 1;
+    if (idx < 0) idx = n - 1;
+    r.Play(idx);
+}
+
+void LcdUI::RadioNextCb(lv_event_t* e) {
+    auto& r = RadioPlayer::GetInstance();
+    int n = (int)r.GetStations().size();
+    if (n <= 0) return;
+    r.Play((r.CurrentIndex() + 1) % n);
+}
+
+void LcdUI::RadioVolCb(lv_event_t* e) {
+    auto& ui = LcdUI::GetInstance();
+    if (ui.slider_radio_vol_) {
+        RadioPlayer::GetInstance().SetVolume((int)lv_slider_get_value(ui.slider_radio_vol_));
+    }
+}
+
+// ---------------- музыка ----------------
+
+void LcdUI::MusicToggleCb(lv_event_t* e) {
+    auto& m = SdMusic::GetInstance();
+    if (m.IsPlaying()) {
+        m.SetPaused(!m.IsPaused());
+        return;
+    }
+    // при заходе на страницу скан уже идёт в фоне; если файлов ещё нет — сканируем
+    if (m.FileCount() == 0) m.MountAndScan();
+    int idx = m.CurrentIndex();
+    if (idx < 0) idx = 0;
+    if (m.FileCount() > 0) m.Play(idx);
+}
+
+void LcdUI::MusicStopCb(lv_event_t* e) {
+    SdMusic::GetInstance().Stop();
+}
+
+void LcdUI::MusicNextCb(lv_event_t* e) {
+    SdMusic::GetInstance().Next(true);
+}
+
+void LcdUI::MusicPrevCb(lv_event_t* e) {
+    SdMusic::GetInstance().Prev();
+}
+
+void LcdUI::MusicSeekCb(lv_event_t* e) {
+    int d = (int)(intptr_t)lv_event_get_user_data(e);
+    SdMusic::GetInstance().SeekDelta(d);
+}
+
+void LcdUI::MusicShufCb(lv_event_t* e) {
+    auto& m = SdMusic::GetInstance();
+    m.SetShuffle(!m.Shuffle());
+}
+
+void LcdUI::MusicRepCb(lv_event_t* e) {
+    auto& m = SdMusic::GetInstance();
+    m.SetRepeat(!m.Repeat());
+}
+
+void LcdUI::MusicPosCb(lv_event_t* e) {
+    auto& ui = LcdUI::GetInstance();
+    if (!ui.slider_music_pos_) return;
+    if (lv_obj_has_state(ui.slider_music_pos_, LV_STATE_PRESSED)) {
+        SdMusic::GetInstance().SeekFraction(
+            (float)lv_slider_get_value(ui.slider_music_pos_) / 1000.0f);
+    }
+}
+
+// ---------------- обновление виджетов ----------------
+
+void LcdUI::RefreshRadioWidgets() {
+    auto& r = RadioPlayer::GetInstance();
+    if (btn_radio_play_) {
+        lv_label_set_text(lv_obj_get_child(btn_radio_play_, 0),
+                          r.IsPlaying() ? "STOP" : "PLAY");
+    }
+    if (lbl_radio_state_) {
+        if (r.IsPlaying()) {
+            lv_obj_set_style_text_color(lbl_radio_state_, Col(0x2BE864), 0);
+            lv_label_set_text(lbl_radio_state_, r.CurrentName().c_str());
+        } else {
+            lv_obj_set_style_text_color(lbl_radio_state_, Col(0xFFFFFF), 0);
+            lv_label_set_text(lbl_radio_state_, "Остановлено");
+        }
+    }
+    if (slider_radio_vol_ && !lv_obj_has_state(slider_radio_vol_, LV_STATE_PRESSED)) {
+        lv_slider_set_value(slider_radio_vol_, r.Volume(), LV_ANIM_OFF);
+    }
+}
+
+void LcdUI::MusicVolCb(lv_event_t* e) {
+    auto& ui = LcdUI::GetInstance();
+    if (ui.slider_music_vol_) {
+        // громкость общая для радио и музыки
+        RadioPlayer::GetInstance().SetVolume((int)lv_slider_get_value(ui.slider_music_vol_));
+    }
+}
+
+void LcdUI::RefreshMusicWidgets() {
+    auto& m = SdMusic::GetInstance();
+    if (lbl_music_title_) {
+        std::string t = m.IsPlaying() ? m.CurrentTitle() : std::string("Нет трека");
+        lv_label_set_text(lbl_music_title_, t.c_str());
+    }
+    if (lbl_music_time_) {
+        char a[16], b[16], s[48];
+        int pos = m.PositionSec(), dur = m.DurationSec();
+        snprintf(a, sizeof(a), "%02d:%02d", pos / 60, pos % 60);
+        snprintf(b, sizeof(b), "%02d:%02d", dur / 60, dur % 60);
+        snprintf(s, sizeof(s), "%s / %s%s", a, b, m.IsPaused() ? " (пауза)" : "");
+        lv_label_set_text(lbl_music_time_, s);
+    }
+    if (btn_music_play_) {
+        lv_label_set_text(lv_obj_get_child(btn_music_play_, 0),
+                          (m.IsPlaying() && !m.IsPaused()) ? "PAUSE" : "PLAY");
+    }
+    if (slider_music_pos_ && !lv_obj_has_state(slider_music_pos_, LV_STATE_PRESSED)) {
+        int dur = m.DurationSec();
+        int v = dur > 0 ? (int)(((float)m.PositionSec() / dur) * 1000.0f) : 0;
+        lv_slider_set_value(slider_music_pos_, ClampI(v, 0, 1000), LV_ANIM_OFF);
+    }
+    if (slider_music_vol_ && !lv_obj_has_state(slider_music_vol_, LV_STATE_PRESSED)) {
+        lv_slider_set_value(slider_music_vol_, RadioPlayer::GetInstance().Volume(),
+                            LV_ANIM_OFF);
+    }
+    if (btn_shuf_) {
+        lv_obj_set_style_bg_color(btn_shuf_, Col(m.Shuffle() ? 0x2BE864 : 0x333B45), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(btn_shuf_, 0),
+                                    Col(m.Shuffle() ? 0x062012 : 0x2BE864), 0);
+    }
+    if (btn_rep_) {
+        lv_obj_set_style_bg_color(btn_rep_, Col(m.Repeat() ? 0x2BE864 : 0x333B45), 0);
+        lv_obj_set_style_text_color(lv_obj_get_child(btn_rep_, 0),
+                                    Col(m.Repeat() ? 0x062012 : 0x2BE864), 0);
+    }
+}
+
+void LcdUI::TimerCb(lv_timer_t* t) {
+    auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
+    if (!ui || ui->screen_ == nullptr) return;
+
+    // время (сервер xiaozhi уже выставляет системное время с учётом часового пояса)
+    time_t now_t = time(nullptr);
+    struct tm lt;
+    localtime_r(&now_t, &lt);
+    if (ui->lbl_time_) {
+        char s[8];
+        strftime(s, sizeof(s), "%H:%M", &lt);
+        lv_label_set_text(ui->lbl_time_, s);
+    }
+    if (ui->scene_area_ != nullptr) {
+        if (ui->lbl_big_clock_ != nullptr) {
+            char s[8];
+            strftime(s, sizeof(s), "%H:%M", &lt);
+            lv_label_set_text(ui->lbl_big_clock_, s);
+        }
+        ui->RebuildScene(SceneKind(Weather::GetInstance().Get().code));
+    }
+
+    // Wi-Fi: полоски по уровню сигнала
+    int lvl = 0;
+    if (WifiManager::GetInstance().IsConnected()) {
+        int rssi = WifiManager::GetInstance().GetRssi();
+        lvl = rssi >= -60 ? 4 : (rssi >= -67 ? 3 : (rssi >= -75 ? 2 : 1));
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (ui->wifi_bars_[i]) {
+            lv_obj_set_style_bg_color(ui->wifi_bars_[i], Col(i < lvl ? 0xFFFFFF : 0x556077), 0);
+        }
+    }
+
+    // батарея
+    int level = -1;
+    bool charging = false, discharging = false;
+    if (Board::GetInstance().GetBatteryLevel(level, charging, discharging) && level >= 0) {
+        if (ui->bar_batt_) lv_bar_set_value(ui->bar_batt_, ClampI(level, 0, 100), LV_ANIM_OFF);
+        if (ui->lbl_batt_) {
+            char s[12];
+            snprintf(s, sizeof(s), "%d%%%s", ClampI(level, 0, 100), charging ? "+" : "");
+            lv_label_set_text(ui->lbl_batt_, s);
+        }
+    }
+
+    // погода: подробности на странице глаз
+    auto w = Weather::GetInstance().Get();
+    if (ui->lbl_weather_) {
+        if (w.valid) {
+            char s[160];
+            snprintf(s, sizeof(s), "%s\n%+.0f°, %s\nмин %+.0f° / макс %+.0f°, влажн. %d%%",
+                     Weather::GetInstance().GetCity().c_str(),
+                     w.temp, Weather::CodeToRu(w.code), w.temp_min, w.temp_max, w.humidity);
+            lv_label_set_text(ui->lbl_weather_, s);
+        } else {
+            lv_label_set_text(ui->lbl_weather_, "погода загружается...");
+        }
+    }
+
+    ui->RefreshRadioWidgets();
+    ui->RefreshMusicWidgets();
+}

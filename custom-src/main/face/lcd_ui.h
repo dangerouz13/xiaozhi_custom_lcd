@@ -1,0 +1,126 @@
+#pragma once
+// lcd_ui.h — экранная оболочка: таскбар (погода/время/Wi-Fi/батарея) и три
+// страницы с листанием свайпом: глаза (перетаскиваются пальцем), радио,
+// музыка с SD в стиле Winamp. Строится из FaceLcdDisplay::SetupUI (под LVGL-lock).
+
+#include <lvgl.h>
+#include <cstdint>
+
+// Помечает «касание попало на элемент нашего UI». TouchTask платы проверяет
+// это перед штатной реакцией (чат/слушание), чтобы не дублировать клик.
+void LcdUiTouchMark();
+bool LcdUiTouchOnUi();
+
+// Калибровка тача: смещение (dx,dy), флип осей и тест-маркер (под LVGL-lock из indev)
+void LcdUiTouchInitCalib();
+void LcdUiTouchApplyCalib(int& x, int& y);   // применить смещение/флип к точке
+void LcdUiTouchSaveCalib(int dx, int dy, bool flipx, bool flipy);
+void LcdUiTouchGetCalib(int& dx, int& dy, bool& flipx, bool& flipy);
+void LcdUiTouchShowMarker(int x, int y);   // показать/передвинуть перекрестие (в тест-режиме)
+void LcdUiTouchTest(bool on);              // тест на 15 с
+// Автокалибровка: показывает перекрестие в центре экрана и ждёт тап по нему.
+// Вычисляет dx/dy автоматически (флипы сбрасываются), результат сохраняется в NVS.
+void LcdUiTouchAutoStart();
+bool LcdUiTouchAutoPending();
+void LcdUiTouchAutoDone(int mx, int my);   // mx,my — экранные координаты БЕЗ калибровки
+
+class LcdUI {
+public:
+    static LcdUI& GetInstance();
+
+    // Строит таскбар + страницы поверх штатного UI (вызывается под LVGL-lock).
+    void Start(lv_obj_t* screen, lv_obj_t* emoji_label, lv_obj_t* emoji_image);
+
+    // Фон-«заставка» страниц: пресеты 0..7 (меняется и с веба)
+    void SetBackground(int preset);
+    int GetBackground() const { return bg_preset_; }
+
+    // Показать/скрыть глаза (true = вместо глаз анимированная погода)
+    void SetFaceSuppressed(bool on);
+    static const char* BackgroundName(int preset);
+
+    int Page() const { return page_; }
+    void GoToPage(int idx);
+
+private:
+    LcdUI() = default;
+
+    static void TimerCb(lv_timer_t* t);
+    static void StateTimerCb(lv_timer_t* t);
+    static void CanvasEvtCb(lv_event_t* e);
+    static void DotCb(lv_event_t* e);
+
+    static void RadioPlayCb(lv_event_t* e);
+    static void RadioPrevCb(lv_event_t* e);
+    static void RadioNextCb(lv_event_t* e);
+    static void RadioVolCb(lv_event_t* e);
+    static void MusicVolCb(lv_event_t* e);
+
+    static void MusicToggleCb(lv_event_t* e);
+    static void MusicStopCb(lv_event_t* e);
+    static void MusicNextCb(lv_event_t* e);
+    static void MusicPrevCb(lv_event_t* e);
+    static void MusicSeekCb(lv_event_t* e);
+    static void MusicShufCb(lv_event_t* e);
+    static void MusicRepCb(lv_event_t* e);
+    static void MusicPosCb(lv_event_t* e);
+
+    static void SkillBtnCb(lv_event_t* e);   // запуск скилла по кнопке
+
+    void BuildTaskbar(lv_obj_t* parent);
+    void BuildPages(lv_obj_t* parent);
+    void BuildEyesPage(lv_obj_t* tile);
+    void BuildWeatherScene(lv_obj_t* tile);   // анимированная погода вместо глаз
+    void RebuildScene(int kind);              // перестроить сцену под новую погоду
+    void BuildRadioPage(lv_obj_t* tile);
+    void BuildMusicPage(lv_obj_t* tile);
+    void BuildSkillPage(lv_obj_t* tile);   // кнопки запуска серверных скиллов
+    void ApplyBackground();
+    void UpdateDots();
+    void RefreshRadioWidgets();
+    void RefreshMusicWidgets();
+
+    lv_obj_t* screen_ = nullptr;
+    lv_obj_t* pager_ = nullptr;
+    // глаза, радио, музыка, скиллы (кнопки запуска серверных голос-скиллов)
+    lv_obj_t* tiles_[4] = {nullptr, nullptr, nullptr, nullptr};
+    lv_obj_t* dots_[4] = {nullptr, nullptr, nullptr, nullptr};
+
+    // таскбар
+    lv_obj_t* lbl_time_ = nullptr;
+    lv_obj_t* lbl_state_ = nullptr;  // индикатор состояния ассистента («Слушаю»/«Говорю»)
+    lv_obj_t* wifi_bars_[4] = {nullptr, nullptr, nullptr, nullptr};
+    lv_obj_t* lbl_batt_ = nullptr;
+    lv_obj_t* bar_batt_ = nullptr;
+
+    // страница глаз
+    lv_obj_t* lbl_weather_ = nullptr;   // текст погоды на подложке
+    lv_obj_t* weather_card_ = nullptr;  // полупрозрачная подложка под текст
+
+    // страница радио (компактная: что играет / кнопки / громкость)
+    lv_obj_t* btn_radio_play_ = nullptr;
+    lv_obj_t* lbl_radio_state_ = nullptr;
+    lv_obj_t* slider_radio_vol_ = nullptr;
+
+    // страница музыки (компактная: трек / время / перемотка / кнопки)
+    // Погодная сцена (страница 0, когда глаза спрятаны)
+    lv_obj_t* scene_area_ = nullptr;      // слой с анимацией
+    lv_obj_t* lbl_big_clock_ = nullptr;
+    lv_obj_t* lbl_scene_desc_ = nullptr;
+    int scene_kind_ = -1;
+    lv_obj_t* lbl_music_title_ = nullptr;
+    lv_obj_t* lbl_music_time_ = nullptr;
+    lv_obj_t* slider_music_pos_ = nullptr;
+    lv_obj_t* slider_music_vol_ = nullptr;
+    lv_obj_t* btn_music_play_ = nullptr;
+    lv_obj_t* btn_shuf_ = nullptr;
+    lv_obj_t* btn_rep_ = nullptr;
+
+    uint8_t bg_preset_ = 0;
+    int page_ = 0;
+    int16_t drag_last_x_ = -1, drag_last_y_ = -1;
+    int press_base_x_ = 0, press_base_y_ = 0;
+    bool press_active_ = false;
+    lv_timer_t* timer_ = nullptr;
+    lv_timer_t* state_timer_ = nullptr;
+};
