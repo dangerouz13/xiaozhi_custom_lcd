@@ -42,6 +42,21 @@ public:
     int Page() const { return page_; }
     void GoToPage(int idx);
 
+    // Настройки экрана (NVS «ui»): заставка, карточка погоды, видимость
+    // страниц (page0..3) и кнопок скиллов (skill0..N). Геттеры читают кэш
+    // (лениво грузится из NVS). Сеттеры пишут NVS и меняют LVGL — вызывать
+    // под lvgl_port_lock, как это делает FaceWeb (в Start() lock уже взят).
+    static int SkillCount();
+    bool IsWallOn();
+    bool IsWeatherOn();
+    bool IsPageOn(int idx);
+    bool IsSkillOn(int idx);
+    int VisiblePageCount();
+    void SetWallOn(bool on);        // false — фон сплошной тёмный, без градиента
+    void SetWeatherOn(bool on);     // карточка погоды на странице глаз
+    bool SetPageOn(int idx, bool on);  // false, если просят скрыть единственную видимую
+    bool SetSkillOn(int idx, bool on); // перестраивает страницу скиллов
+
 private:
     LcdUI() = default;
 
@@ -77,6 +92,9 @@ private:
     void BuildSkillPage(lv_obj_t* tile);   // кнопки запуска серверных скиллов
     void ApplyBackground();
     void UpdateDots();
+    void LoadUiPrefs();   // ленивая загрузка NVS «ui» в кэш видимости
+    void LayoutDots();    // расстановка и видимость точек-навигации
+    bool page_hidden(int idx) const { return !page_on_[idx]; }
     void RefreshRadioWidgets();
     void RefreshMusicWidgets();
 
@@ -118,6 +136,12 @@ private:
 
     uint8_t bg_preset_ = 0;
     int page_ = 0;
+    // кэш NVS «ui» (wall/wthr/page0..3/skill0..6)
+    bool ui_prefs_loaded_ = false;
+    bool wall_on_ = true;
+    bool weather_on_ = true;
+    bool page_on_[4] = {true, true, true, true};
+    bool skill_on_[8] = {true, true, true, true, true, true, true, true};
     int16_t drag_last_x_ = -1, drag_last_y_ = -1;
     int press_base_x_ = 0, press_base_y_ = 0;
     bool press_active_ = false;

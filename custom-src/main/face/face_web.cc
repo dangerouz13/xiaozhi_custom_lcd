@@ -13,6 +13,7 @@
 #include "sd_music.h"
 #include "weather.h"
 #include <wifi_manager.h>
+#include <board.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
@@ -115,6 +116,13 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
   </div>
 </section>
 <section id="t-screen">
+  <div class="card"><h2>Громкость</h2>
+    <div class="row"><button class="go" id="sysVolDown">−10%</button>
+      <span id="sysVolVal" style="min-width:56px;text-align:center">70%</span>
+      <button class="go" id="sysVolUp">+10%</button>
+      <input type="range" id="sysVolIn" min="0" max="100" step="10" value="70" style="flex:1">
+      <span style="color:var(--mut);font-size:13px">общая громкость динамика</span></div>
+  </div>
   <div class="card"><h2>Экран и погода</h2>
     <div class="row"><label class="swl" style="min-width:280px">Город
       <input type="text" id="wCity" placeholder="Краснодар">
@@ -125,6 +133,13 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
     <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Что показывать на первом экране:</div>
     <div class="row"><button class="opt" id="faceEyes">Глаза</button>
       <button class="opt" id="faceWeather">Анимированная погода</button></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Элементы экрана:</div>
+    <div class="row"><button class="opt" id="wallOn">Заставка (фон-градиент)</button>
+      <button class="opt" id="wthrOn">Карточка погоды на экране глаз</button></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Страницы (что листается свайпом):</div>
+    <div class="row" id="pageBtns"></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Кнопки на экране «Скиллы»:</div>
+    <div class="row" id="skillBtns"></div>
     <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Калибровка тача
       (если тап попадает мимо — подвиньте точку касания):</div>
     <div class="row"><label class="swl" style="min-width:280px">Смещение X
@@ -210,11 +225,19 @@ function buildRadio(){
       const row=document.createElement('div'); row.className='row'; row.style.margin='4px 0';
       const b=document.createElement('button'); b.className='opt'; b.style.flex='1'; b.textContent=s.name;
       b.onclick=()=>j('/api/radio/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})}).then(()=>buildRadio());
+      const mb=document.createElement('button'); mb.className='opt'; mb.textContent='BTN'; mb.style.width='46px';
+      mb.title='Играть эту станцию экранной кнопкой «Радио» (без сервера)';
+      mb.onclick=()=>postJson('/api/radio/btn',{index:i}).then(buildRadio);
       const d=document.createElement('button'); d.className='opt'; d.textContent='✕'; d.style.width='46px';
       d.onclick=()=>j('/api/radio/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})}).then(()=>buildRadio());
       if(r.playing&&r.current_index===i)b.classList.add('on');
-      row.appendChild(b); row.appendChild(d); list.appendChild(row);
+      if(r.btn_index===i)mb.classList.add('on');
+      row.appendChild(b); row.appendChild(mb); row.appendChild(d); list.appendChild(row);
     });
+    const bo=document.createElement('button'); bo.className='opt'; bo.textContent='BTN ✕ — кнопка «Радио» работает как голосовой скилл';
+    bo.onclick=()=>postJson('/api/radio/btn',{index:-1}).then(buildRadio);
+    if(r.btn_index==null||r.btn_index<0)bo.classList.add('on');
+    list.appendChild(bo);
     document.getElementById('radioState').textContent=r.playing?('Играет: '+r.current):'Остановлено';
     document.getElementById('volIn').value=r.volume||80;
     document.getElementById('volVal').textContent=(r.volume||80)+'%';
@@ -247,6 +270,11 @@ document.getElementById('trAdd').onclick=()=>{
 };
 document.getElementById('faceEyes').onclick=()=>j('/api/ui/face',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({suppressed:false})}).then(load);
 document.getElementById('faceWeather').onclick=()=>j('/api/ui/face',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({suppressed:true})}).then(load);
+document.getElementById('wallOn').onclick=()=>postJson('/api/ui/wall',{on:!document.getElementById('wallOn').classList.contains('on')}).then(buildScreen);
+document.getElementById('wthrOn').onclick=()=>postJson('/api/ui/weather',{on:!document.getElementById('wthrOn').classList.contains('on')}).then(buildScreen);
+document.getElementById('sysVolDown').onclick=()=>sysVolStep(-10);
+document.getElementById('sysVolUp').onclick=()=>sysVolStep(10);
+document.getElementById('sysVolIn').onchange=()=>sysVol(parseInt(document.getElementById('sysVolIn').value,10));
 document.getElementById('calDx').oninput=()=>{document.getElementById('calDxv').textContent=document.getElementById('calDx').value};
 document.getElementById('calDy').oninput=()=>{document.getElementById('calDyv').textContent=document.getElementById('calDy').value};
 document.getElementById('calApply').onclick=()=>{
@@ -290,8 +318,36 @@ document.getElementById('camSnap').onclick=()=>{
    const on=!document.getElementById(id).classList.contains('on');
    j(api,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value:on})}).then(load)}});
 
+const PAGE_NAMES=['Глаза','Радио','Музыка','Скиллы'];
+const SKILL_NAMES=['Радио','Волна','Музыка','Сказки','Погода','Новости','Стоп'];
+function postJson(u,b){return j(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})}
+function sysVol(v){postJson('/api/volume',{value:v}).then(sysVolReload)}
+function sysVolStep(d){postJson('/api/volume',{delta:d}).then(sysVolReload)}
+function sysVolShow(v){if(v==null)v=70;document.getElementById('sysVolVal').textContent=v+'%';document.getElementById('sysVolIn').value=v}
+function sysVolReload(r){if(r&&r.error)return;sysVolShow(r&&r.value!=null?r.value:st_vol_cache)}
+let st_vol_cache=70;
+function applyScreenCfg(r){
+  st_vol_cache=(r.volume==null)?70:r.volume; sysVolShow(st_vol_cache);
+  document.getElementById('wallOn').classList.toggle('on',r.wall_on!==false);
+  document.getElementById('wthrOn').classList.toggle('on',r.weather_on!==false);
+  const pb=document.getElementById('pageBtns');
+  if(pb.children.length===0){
+    PAGE_NAMES.forEach((n,i)=>{const b=document.createElement('button');b.className='opt';b.textContent=n;
+      b.onclick=()=>postJson('/api/ui/page',{index:i,on:!b.classList.contains('on')}).then(buildScreen);
+      pb.appendChild(b);});
+  }
+  (r.pages||[1,1,1,1]).forEach((v,i)=>{const b=pb.children[i];if(b)b.classList.toggle('on',!!v)});
+  const sb=document.getElementById('skillBtns');
+  if(sb.children.length===0){
+    SKILL_NAMES.forEach((n,i)=>{const b=document.createElement('button');b.className='opt';b.textContent=n;
+      b.onclick=()=>postJson('/api/ui/skill',{index:i,on:!b.classList.contains('on')}).then(buildScreen);
+      sb.appendChild(b);});
+  }
+  (r.skills||[]).forEach((v,i)=>{const b=sb.children[i];if(b)b.classList.toggle('on',!!v)});
+}
 function buildScreen(){
   j('/api/ui/status').then(r=>{
+    applyScreenCfg(r);
     if(r.touch){
       document.getElementById('calDx').value=r.touch.dx||0;
       document.getElementById('calDy').value=r.touch.dy||0;
@@ -370,7 +426,8 @@ document.getElementById('eqReset').onclick=()=>{
 load();buildLists();buildRadio();buildScreen();
 </script></body></html>)HTML";
 
-std::string JsonOk(const char* extra = "{}") {
+// default "" — иначе JsonOk() давало битый JSON вида {"ok":true,{}}
+std::string JsonOk(const char* extra = "") {
     return std::string("{\"ok\":true,") + (extra[0] ? extra : "") + "}";
 }
 
@@ -501,6 +558,49 @@ esp_err_t ApiCameraFrame(httpd_req_t* req) {
     return ESP_OK;
 }
 
+// ---------------- системная громкость ----------------
+// Уровень вывода AudioCodec (динамик). Источник истины — NVS «ui» ключ «vol»
+// (0..100, по умолчанию 70). Применяем сразу и переживаем перезагрузку:
+// прошивка восстанавливает значение из NVS в InitializeFaceStack().
+
+int SysVolumeGet() {
+    Settings s("ui", true);
+    int v = (int)s.GetInt("vol", 70);
+    return v < 0 ? 0 : (v > 100 ? 100 : v);
+}
+
+void SysVolumeApply(int v) {
+    v = v < 0 ? 0 : (v > 100 ? 100 : v);
+    if (auto* codec = Board::GetInstance().GetAudioCodec()) {
+        codec->SetOutputVolume(v);
+    }
+    Settings s("ui", true);
+    s.SetInt("vol", v);
+}
+
+esp_err_t ApiVolumeGet(httpd_req_t* req) {
+    char out[48];
+    snprintf(out, sizeof(out), "{\"value\":%d}", SysVolumeGet());
+    return SendJson(req, out);
+}
+
+// value — абсолютное значение; delta — шаг (кнопки ±10% на вебе)
+esp_err_t ApiVolumeSet(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* v = cJSON_GetObjectItem(root, "value");
+    const cJSON* d = cJSON_GetObjectItem(root, "delta");
+    int nv = SysVolumeGet();
+    if (cJSON_IsNumber(v)) nv = (int)v->valuedouble;
+    else if (cJSON_IsNumber(d)) nv += (int)d->valuedouble;
+    cJSON_Delete(root);
+    SysVolumeApply(nv);
+    char out[64];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"value\":%d}", SysVolumeGet());
+    return SendJson(req, out);
+}
+
 // ---------------- радио ----------------
 
 RadioPlayer& radio() { return RadioPlayer::GetInstance(); }
@@ -511,6 +611,11 @@ esp_err_t ApiRadioStatus(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "current_index", radio().CurrentIndex());
     cJSON_AddStringToObject(root, "current", radio().CurrentName().c_str());
     cJSON_AddNumberToObject(root, "volume", radio().Volume());
+    {
+        // станции, назначенные экранной кнопке «Радио» (-1 — голосовой скилл)
+        Settings s("radio", true);
+        cJSON_AddNumberToObject(root, "btn_index", (int)s.GetInt("btn", -1));
+    }
     cJSON* arr = cJSON_AddArrayToObject(root, "stations");
     for (auto& st : radio().GetStations()) {
         cJSON* item = cJSON_CreateObject();
@@ -576,6 +681,21 @@ esp_err_t ApiRadioDel(httpd_req_t* req) {
     if (cJSON_IsNumber(idx)) ok = radio().DeleteStation((int)idx->valuedouble);
     cJSON_Delete(root);
     return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"не удалено\"}");
+}
+
+// Назначить экранной кнопке «Радио» станцию для локального воспроизведения
+// (индекс из /api/radio). index = -1 — снять, кнопка снова шлёт скилл на сервер.
+esp_err_t ApiRadioBtn(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* idx = cJSON_GetObjectItem(root, "index");
+    if (cJSON_IsNumber(idx)) {
+        Settings s("radio", true);
+        s.SetInt("btn", (int32_t)idx->valuedouble);
+    }
+    cJSON_Delete(root);
+    return SendJson(req, JsonOk());
 }
 
 
@@ -748,6 +868,16 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
     auto& m = SdMusic::GetInstance();
     int tdx, tdy; bool tfx, tfy;
     LcdUiTouchGetCalib(tdx, tdy, tfx, tfy);
+    auto& ui = LcdUI::GetInstance();
+    std::string pages, skills;
+    for (int i = 0; i < 4; ++i) {
+        pages += (i ? "," : "");
+        pages += ui.IsPageOn(i) ? "1" : "0";
+    }
+    for (int i = 0; i < LcdUI::SkillCount(); ++i) {
+        skills += (i ? "," : "");
+        skills += ui.IsSkillOn(i) ? "1" : "0";
+    }
     char out[1280];
     snprintf(out, sizeof(out),
         "{\"city\":\"%s\",\"bg\":%d,"
@@ -756,8 +886,9 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         "\"weather\":{\"valid\":%s,\"temp\":%.1f,\"code\":%d,\"hum\":%d,\"wind\":%.0f,"
         "\"tmin\":%.1f,\"tmax\":%.1f,\"desc\":\"%s\"},"
         "\"music\":{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"index\":%d,\"title\":\"%s\",\"eq\":[%d,%d,%d]},"
-        "\"radio\":{\"playing\":%s,\"current\":%d}}",
-        w.GetCity().c_str(), LcdUI::GetInstance().GetBackground(), ex, ey,
+        "\"radio\":{\"playing\":%s,\"current\":%d},"
+        "\"volume\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s]}",
+        w.GetCity().c_str(), ui.GetBackground(), ex, ey,
         FaceEngine::GetInstance().IsSuppressed() ? "true" : "false",
         tdx, tdy, tfx ? "true" : "false", tfy ? "true" : "false",
         wd.valid ? "true" : "false", wd.temp, wd.code, wd.humidity, wd.wind,
@@ -765,7 +896,9 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         m.IsMounted() ? "true" : "false", m.FileCount(),
         m.IsPlaying() ? "true" : "false", m.CurrentIndex(),
         m.CurrentTitle().c_str(), m.Eq(0), m.Eq(1), m.Eq(2),
-        r.IsPlaying() ? "true" : "false", r.CurrentIndex());
+        r.IsPlaying() ? "true" : "false", r.CurrentIndex(),
+        SysVolumeGet(), ui.IsWallOn() ? "true" : "false",
+        ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str());
     return SendJson(req, out);
 }
 
@@ -797,6 +930,67 @@ esp_err_t ApiUiBg(httpd_req_t* req) {
     LcdUI::GetInstance().SetBackground(preset);
     lvgl_port_unlock();
     return SendJson(req, JsonOk());
+}
+
+// Заставка вкл/выкл (выкл — сплошной тёмный фон вместо градиента)
+esp_err_t ApiUiWall(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* on = cJSON_GetObjectItem(root, "on");
+    bool v = cJSON_IsBool(on) ? cJSON_IsTrue(on) : true;
+    cJSON_Delete(root);
+    lvgl_port_lock(3000);
+    LcdUI::GetInstance().SetWallOn(v);
+    lvgl_port_unlock();
+    return SendJson(req, JsonOk());
+}
+
+// Карточка погоды на странице глаз
+esp_err_t ApiUiWeather(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* on = cJSON_GetObjectItem(root, "on");
+    bool v = cJSON_IsBool(on) ? cJSON_IsTrue(on) : true;
+    cJSON_Delete(root);
+    lvgl_port_lock(3000);
+    LcdUI::GetInstance().SetWeatherOn(v);
+    lvgl_port_unlock();
+    return SendJson(req, JsonOk());
+}
+
+// Видимость страницы (глаза/радио/музыка/скиллы). Последнюю видимую не глушим.
+esp_err_t ApiUiPage(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* idx = cJSON_GetObjectItem(root, "index");
+    const cJSON* on = cJSON_GetObjectItem(root, "on");
+    int i = cJSON_IsNumber(idx) ? (int)idx->valuedouble : -1;
+    bool v = cJSON_IsBool(on) ? cJSON_IsTrue(on) : true;
+    cJSON_Delete(root);
+    lvgl_port_lock(3000);
+    bool ok = LcdUI::GetInstance().SetPageOn(i, v);
+    lvgl_port_unlock();
+    return SendJson(req, ok ? JsonOk()
+        : "{\"ok\":false,\"error\":\"нельзя скрыть единственную видимую страницу\"}");
+}
+
+// Видимость кнопки скилла на экране «Скиллы» (страница перестраивается сразу)
+esp_err_t ApiUiSkill(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* idx = cJSON_GetObjectItem(root, "index");
+    const cJSON* on = cJSON_GetObjectItem(root, "on");
+    int i = cJSON_IsNumber(idx) ? (int)idx->valuedouble : -1;
+    bool v = cJSON_IsBool(on) ? cJSON_IsTrue(on) : true;
+    cJSON_Delete(root);
+    lvgl_port_lock(3000);
+    bool ok = LcdUI::GetInstance().SetSkillOn(i, v);
+    lvgl_port_unlock();
+    return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"нет такой кнопки\"}");
 }
 
 esp_err_t ApiUiEyes(httpd_req_t* req) {
@@ -898,6 +1092,13 @@ httpd_uri_t gUris[] = {
     {"/api/ui/touch", HTTP_POST, ApiUiTouch, nullptr},
     {"/api/ui/touch_test", HTTP_POST, ApiUiTouchTest, nullptr},
     {"/api/ui/touch_auto", HTTP_POST, ApiUiTouchAuto, nullptr},
+    {"/api/volume", HTTP_GET, ApiVolumeGet, nullptr},
+    {"/api/volume", HTTP_POST, ApiVolumeSet, nullptr},
+    {"/api/ui/wall", HTTP_POST, ApiUiWall, nullptr},
+    {"/api/ui/weather", HTTP_POST, ApiUiWeather, nullptr},
+    {"/api/ui/page", HTTP_POST, ApiUiPage, nullptr},
+    {"/api/ui/skill", HTTP_POST, ApiUiSkill, nullptr},
+    {"/api/radio/btn", HTTP_POST, ApiRadioBtn, nullptr},
 };
 
 } // namespace
@@ -941,7 +1142,7 @@ void FaceWeb::StartTask(void* /*arg*/) {
         bool connected = WifiManager::GetInstance().IsConnected();
         if (connected && !self.running_) {
             httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-            cfg.max_uri_handlers = 40;  // 33 маршрута + запас
+            cfg.max_uri_handlers = 48;  // 40 маршрутов + запас
             httpd_handle_t server = nullptr;
             if (httpd_start(&server, &cfg) == ESP_OK) {
                 for (auto& uri : gUris) httpd_register_uri_handler(server, &uri);

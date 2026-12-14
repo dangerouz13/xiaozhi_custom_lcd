@@ -258,6 +258,7 @@ void LcdUI::Start(lv_obj_t* screen, lv_obj_t* emoji_label, lv_obj_t* emoji_image
         Settings s("face", true);
         bg_preset_ = (uint8_t)ClampI((int)s.GetInt("bg", 0), 0, 7);
     }
+    LoadUiPrefs();
 
     LcdUiTouchInitCalib();
     BuildTaskbar(screen);
@@ -351,8 +352,15 @@ void LcdUI::BuildPages(lv_obj_t* parent) {
         [](lv_event_t* e) {
             auto* ui = static_cast<LcdUI*>(lv_event_get_user_data(e));
             if (!ui) return;
-            int x = (int)lv_obj_get_scroll_x(ui->pager_);
-            ui->page_ = ClampI((x + kW / 2) / kW, 0, kPageCount - 1);
+            // страницы могут быть скрыты — позиция считаем по видимым тайлам
+            int sx = (int)lv_obj_get_scroll_x(ui->pager_);
+            int best = ui->page_, best_d = 0x7FFFFFFF;
+            for (int i = 0; i < kPageCount; ++i) {
+                if (!ui->tiles_[i] || ui->page_hidden(i)) continue;
+                int d = abs((int)lv_obj_get_x(ui->tiles_[i]) - sx);
+                if (d < best_d) { best_d = d; best = i; }
+            }
+            ui->page_ = best;
             ui->UpdateDots();
             if (ui->page_ == 2) SdMusic::GetInstance().ScanAsync();
         },
@@ -374,6 +382,23 @@ void LcdUI::BuildPages(lv_obj_t* parent) {
         lv_obj_align(dots_[i], LV_ALIGN_BOTTOM_MID,
                      (i * 16) - ((kPageCount - 1) * 16) / 2, -kStatusH - 2);
         lv_obj_add_event_cb(dots_[i], DotCb, LV_EVENT_CLICKED, this);
+    }
+
+    // сохранённая видимость страниц: скрытые исключаемы из flex-раскладки
+    // пейджера (LVGL не laid-ит детей с HIDDEN), точки — только видимые
+    LoadUiPrefs();
+    int first_vis = -1;
+    for (int i = 0; i < kPageCount; ++i) {
+        if (!page_on_[i]) {
+            lv_obj_add_flag(tiles_[i], LV_OBJ_FLAG_HIDDEN);
+        } else if (first_vis < 0) {
+            first_vis = i;
+        }
+    }
+    LayoutDots();
+    if (first_vis > 0) {
+        page_ = first_vis;
+        lv_obj_scroll_to_view(tiles_[page_], LV_ANIM_OFF);
     }
 }
 
@@ -667,6 +692,8 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_obj_set_width(lbl_weather_, kW - 40);
     lv_label_set_text(lbl_weather_, "");
     lv_obj_center(lbl_weather_);
+
+    if (!weather_on_) lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
 }
 
 void LcdUI::BuildRadioPage(lv_obj_t* tile) {
@@ -716,24 +743,51 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
         // «Стоп» — отдельный путь: фраза кросс-стопа в SkillLauncher::StopAll()
         if (strcmp(def->label, "Стоп") == 0) {
             SkillLauncher::StopAll();
-        } else {
-            SkillLauncher::Launch(*def);
+            return;
         }
+        // «Радио»: если в веб-интерфейсе кнопке назначена станция
+        // (NVS «radio» ключ «btn») — играем её локально, минуя сервер.
+        if (strcmp(def->label, "Радио") == 0) {
+            Settings s("radio", true);
+            int bi = (int)s.GetInt("btn", -1);
+            if (bi >= 0) {
+                auto& r = RadioPlayer::GetInstance();
+                if (bi >= (int)r.GetStations().size()) bi = -1;  // станцию удалили
+                if (bi >= 0 && r.Play(bi)) return;
+            }
+            // станция не выбрана/недоступна — прежнее поведение: серверный скилл
+        }
+        SkillLauncher::Launch(*def);
     }
 }
 
+// число кнопок скиллов (статический список выше)
+int LcdUI::SkillCount() { return (int)(sizeof(kSkills) / sizeof(kSkills[0])); }
+
 void LcdUI::BuildSkillPage(lv_obj_t* tile) {
+    // перестроение (live-обновление из веба): снимаем прежних детей
+    while (lv_obj_get_child_cnt(tile) > 0) {
+        lv_obj_del(lv_obj_get_child(tile, 0));
+    }
+    LoadUiPrefs();
+
     lv_obj_t* title = NewLabel(tile, "СКИЛЛЫ", 0xCBA24A);
     lv_obj_set_pos(title, 8, 6);
 
     const int cols = 3;
     const int bw = 94, bh = 42, gx = 11, gy = 6;
-    const int rows = (int)(sizeof(kSkills) / sizeof(kSkills[0]) + cols - 1) / cols;
     const int x0 = (kW - (cols * bw + (cols - 1) * gx)) / 2;
     const int y0 = 30;
-    const int n = (int)(sizeof(kSkills) / sizeof(kSkills[0]));
-    for (int i = 0; i < n; ++i) {
-        int r = i / cols, c = i % cols;
+    // строим только видимые кнопки компактной сеткой
+    int vis[8], n = 0;
+    const int total = (int)(sizeof(kSkills) / sizeof(kSkills[0]));
+    for (int i = 0; i < total; ++i) {
+        if (skill_on_[i]) vis[n++] = i;
+    }
+    const int rows = (n + cols - 1) / cols;
+    for (int j = 0; j < n; ++j) {
+        int i = vis[j];
+        int r = j / cols, c = j % cols;
         lv_obj_t* b = NewBtn(tile, kSkills[i].label, bw, bh, SkillBtnCb);
         lv_obj_set_user_data(b, (void*)&kSkills[i]);
         lv_obj_set_pos(b, x0 + c * (bw + gx), y0 + r * (bh + gy));
@@ -745,7 +799,7 @@ void LcdUI::BuildSkillPage(lv_obj_t* tile) {
     }
     // Подложка-подсказка внизу: кнопки дублируют голосовые команды
     lv_obj_t* hint = NewLabel(tile, "кнопки = голосовые команды", 0x6B7488);
-    int last_row_bottom = y0 + (rows - 1) * (bh + gy) + bh;
+    int last_row_bottom = y0 + ((rows > 0 ? rows : 1) - 1) * (bh + gy) + bh;
     lv_obj_set_pos(hint, x0, last_row_bottom + 4);
 }
 
@@ -838,7 +892,10 @@ void LcdUI::SetBackground(int preset) {
 
 void LcdUI::ApplyBackground() {
     if (screen_ == nullptr) return;
+    LoadUiPrefs();
+    // заставка выключена — сплошной почти-чёрный фон вместо градиента
     uint32_t c1 = kBgs[bg_preset_][0], c2 = kBgs[bg_preset_][1];
+    if (!wall_on_) { c1 = c2 = 0x05070D; }
     // высота страниц (26+190) меньше высоты дисплея (240): снизу оставалась
     // полоса ~24 px с дефолтным серым фоном LVGL. Красим весь экран верхним
     // цветом пресета — полоса уходит.
@@ -854,16 +911,142 @@ void LcdUI::ApplyBackground() {
 }
 
 void LcdUI::GoToPage(int idx) {
+    LoadUiPrefs();
     page_ = ClampI(idx, 0, kPageCount - 1);
+    if (page_hidden(page_)) {
+        // страницу скрыли, пока на ней стояли — встанем на ближайшую видимую
+        for (int i = 0; i < kPageCount; ++i) {
+            if (!page_hidden(i)) { page_ = i; break; }
+        }
+    }
     if (pager_) lv_obj_scroll_to_view(tiles_[page_], LV_ANIM_ON);
     UpdateDots();
 }
 
 void LcdUI::UpdateDots() {
     for (int i = 0; i < kPageCount; ++i) {
-        if (!dots_[i]) continue;
+        if (!dots_[i] || page_hidden(i)) continue;
         lv_obj_set_style_bg_color(dots_[i], Col(i == page_ ? 0xFFFFFF : 0x556077), 0);
     }
+}
+
+// точки навигации: только для видимых страниц, центрированы по ширине экрана
+void LcdUI::LayoutDots() {
+    int vis = VisiblePageCount();
+    if (vis <= 0) return;
+    int vis_idx = 0;
+    for (int i = 0; i < kPageCount; ++i) {
+        if (!dots_[i]) continue;
+        if (page_hidden(i)) {
+            lv_obj_add_flag(dots_[i], LV_OBJ_FLAG_HIDDEN);
+            continue;
+        }
+        lv_obj_clear_flag(dots_[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(dots_[i], LV_ALIGN_BOTTOM_MID,
+                     (vis_idx * 16) - ((vis - 1) * 16) / 2, -kStatusH - 2);
+        ++vis_idx;
+    }
+}
+
+// ---------------- настройки экрана (NVS «ui») ----------------
+
+void LcdUI::LoadUiPrefs() {
+    if (ui_prefs_loaded_) return;
+    ui_prefs_loaded_ = true;
+    Settings s("ui", true);
+    wall_on_ = s.GetBool("wall", true);
+    weather_on_ = s.GetBool("wthr", true);
+    char k[12];
+    int vis = 0;
+    for (int i = 0; i < kPageCount; ++i) {
+        snprintf(k, sizeof(k), "page%d", i);
+        page_on_[i] = s.GetBool(k, true);
+        if (page_on_[i]) ++vis;
+    }
+    if (vis == 0) page_on_[0] = true;  // хотя бы одна страница обязана быть видна
+    for (int i = 0; i < SkillCount() && i < 8; ++i) {
+        snprintf(k, sizeof(k), "skill%d", i);
+        skill_on_[i] = s.GetBool(k, true);
+    }
+}
+
+bool LcdUI::IsWallOn() { LoadUiPrefs(); return wall_on_; }
+bool LcdUI::IsWeatherOn() { LoadUiPrefs(); return weather_on_; }
+
+bool LcdUI::IsPageOn(int idx) {
+    LoadUiPrefs();
+    return idx >= 0 && idx < kPageCount && page_on_[idx];
+}
+
+bool LcdUI::IsSkillOn(int idx) {
+    LoadUiPrefs();
+    return idx >= 0 && idx < SkillCount() && skill_on_[idx];
+}
+
+int LcdUI::VisiblePageCount() {
+    LoadUiPrefs();
+    int n = 0;
+    for (int i = 0; i < kPageCount; ++i) {
+        if (page_on_[i]) ++n;
+    }
+    return n;
+}
+
+void LcdUI::SetWallOn(bool on) {
+    LoadUiPrefs();
+    wall_on_ = on;
+    Settings s("ui", true);
+    s.SetBool("wall", on);
+    ApplyBackground();
+}
+
+void LcdUI::SetWeatherOn(bool on) {
+    LoadUiPrefs();
+    weather_on_ = on;
+    Settings s("ui", true);
+    s.SetBool("wthr", on);
+    if (weather_card_ != nullptr) {
+        if (on) lv_obj_clear_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+bool LcdUI::SetPageOn(int idx, bool on) {
+    LoadUiPrefs();
+    if (idx < 0 || idx >= kPageCount) return false;
+    if (!on && VisiblePageCount() <= 1) return false;  // последнюю видимую не глушим
+    page_on_[idx] = on;
+    char k[12];
+    snprintf(k, sizeof(k), "page%d", idx);
+    Settings s("ui", true);
+    s.SetBool(k, on);
+    if (screen_ != nullptr && tiles_[idx] != nullptr) {
+        if (on) lv_obj_clear_flag(tiles_[idx], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(tiles_[idx], LV_OBJ_FLAG_HIDDEN);
+        LayoutDots();
+        if (!on && page_ == idx) {
+            for (int i = 0; i < kPageCount; ++i) {
+                if (!page_hidden(i)) { page_ = i; break; }
+            }
+            lv_obj_scroll_to_view(tiles_[page_], LV_ANIM_OFF);
+        }
+        UpdateDots();
+    }
+    return true;
+}
+
+bool LcdUI::SetSkillOn(int idx, bool on) {
+    LoadUiPrefs();
+    if (idx < 0 || idx >= SkillCount()) return false;
+    skill_on_[idx] = on;
+    char k[12];
+    snprintf(k, sizeof(k), "skill%d", idx);
+    Settings s("ui", true);
+    s.SetBool(k, on);
+    if (screen_ != nullptr && tiles_[3] != nullptr) {
+        BuildSkillPage(tiles_[3]);
+    }
+    return true;
 }
 
 // ---------------- перетаскивание глаз ----------------
@@ -1119,9 +1302,9 @@ void LcdUI::TimerCb(lv_timer_t* t) {
         }
     }
 
-    // погода: подробности на странице глаз
+    // погода: подробности на странице глаз (карточку можно скрыть из веба)
     auto w = Weather::GetInstance().Get();
-    if (ui->lbl_weather_) {
+    if (ui->lbl_weather_ && ui->weather_on_) {
         if (w.valid) {
             char s[160];
             snprintf(s, sizeof(s), "%s\n%+.0f°, %s\nмин %+.0f° / макс %+.0f°, влажн. %d%%",

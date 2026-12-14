@@ -30,6 +30,7 @@
 #include "face/weather.h"
 #include "face/media_tools.h"
 #include "face/ip_camera.h"
+#include "settings.h"
 
 #define TAG "FreenoveESP32S3Display"
 
@@ -274,6 +275,15 @@ private:
         FaceWeb::GetInstance().Start();
         Weather::GetInstance().Start();   // фоновое обновление погоды (Open-Meteo)
         media_tools::Register();          // голосовое управление радио и музыкой (MCP)
+        // Громкость вывода из NVS («ui»/«vol», дефолт 70): переживаем перезагрузку.
+        // До открытия устройства SetOutputVolume только запоминает значение,
+        // UpdateDeviceState применит его при esp_codec_dev_open.
+        Settings s("ui", true);
+        int vol = (int)s.GetInt("vol", 70);
+        if (vol < 0) vol = 0;
+        if (vol > 100) vol = 100;
+        if (auto* codec = GetAudioCodec()) codec->SetOutputVolume(vol);
+        ESP_LOGI(TAG, "system output volume restored: %d", vol);
     }
 
     static void OnBoardTouchSafe(uint16_t x, uint16_t y, bool pressed) {
