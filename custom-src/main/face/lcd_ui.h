@@ -5,6 +5,16 @@
 
 #include <lvgl.h>
 #include <cstdint>
+#include <string>
+
+// Строка «сейчас играет» на первом экране (страница глаз). Заполняется из
+// TimerCb по приоритету: радио -> трек SD -> эфир сервера. Серверные навыки
+// (music/wave/story) передают точное название через POST /api/nowplaying,
+// который вызывает LcdUiPushNowPlaying(). Пустая строка = сброс (конец навыка).
+// Вызывать можно из любого таска (защито мьютексом), LVGL-мутаций здесь нет.
+void LcdUiPushNowPlaying(const std::string& text);
+// Текущее серверное название (для GET /api/nowplaying) или "" если ничего.
+std::string LcdUiGetNowPlaying();
 
 // Помечает «касание попало на элемент нашего UI». TouchTask платы проверяет
 // это перед штатной реакцией (чат/слушание), чтобы не дублировать клик.
@@ -97,6 +107,7 @@ private:
     bool page_hidden(int idx) const { return !page_on_[idx]; }
     void RefreshRadioWidgets();
     void RefreshMusicWidgets();
+    void RefreshNowPlaying();   // строка «сейчас играет» на странице глаз
 
     lv_obj_t* screen_ = nullptr;
     lv_obj_t* pager_ = nullptr;
@@ -114,6 +125,8 @@ private:
     // страница глаз
     lv_obj_t* lbl_weather_ = nullptr;   // текст погоды на подложке
     lv_obj_t* weather_card_ = nullptr;  // полупрозрачная подложка под текст
+    lv_obj_t* lbl_nowplaying_ = nullptr; // строка «сейчас играет» над карточкой погоды
+    bool np_server_active_ = false;      // показываем серверный тайтл (сброс при уходе из Speaking)
 
     // страница радио (компактная: что играет / кнопки / громкость)
     lv_obj_t* btn_radio_play_ = nullptr;

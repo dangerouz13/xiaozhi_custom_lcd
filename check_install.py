@@ -9,10 +9,10 @@ KEY_LINES = {
     "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc": ["FaceLcdDisplay", "IpCamera", "InitializeFaceStack", "SetOutputVolume"],
     "main/CMakeLists.txt": ["face/face_engine.cc", '"face" "boards/common"', "esp_http_server", "face/skill_launcher.cc"],
     "main/face/face_engine.h": ["class FaceEngine", "class FaceLcdDisplay"],
-    "main/face/face_engine.cc": ["esp_lvgl_port.h"],
+    "main/face/face_engine.cc": ["esp_lvgl_port.h", "SetChatMessage", "Включаю"],
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
-    "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn"],
-    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill"],
+    "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn", "RefreshNowPlaying", "LcdUiPushNowPlaying", "LcdUiGetNowPlaying"],
+    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost"],
     "main/face/skill_launcher.cc": ["WakeWordInvoke"],
 }
 ap = argparse.ArgumentParser()
@@ -23,7 +23,7 @@ for f, keys in KEY_LINES.items():
     p = os.path.join(args.path, f)
     if not os.path.isfile(p):
         print(f"[ОТСУТСТВУЕТ] {f}"); ok = False; continue
-    content = open(p).read()
+    content = open(p, encoding="utf-8").read()
     for k in keys:
         if k not in content:
             print(f"[НЕ УСТАНОВЛЕНО] {f}: маркер «{k}» не найден"); ok = False

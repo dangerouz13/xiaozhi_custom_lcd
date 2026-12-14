@@ -1024,6 +1024,33 @@ esp_err_t ApiMusicScan(httpd_req_t* req) {
     return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"SD не смонтирована\"}");
 }
 
+// ---------------- «сейчас играет» для серверных навыков ----------------
+// Навык (music/wave/story) шлёт точное название проигрываемого трека:
+//   POST /api/nowplaying  {"text":"Название исполнителя"}
+// Пустой text (или {"text":""}) = сброс — строка исчезнет на экране глаз.
+// Само отображение и приоритеты (радио/SD/эфир) считает LVGL-таймер в lcd_ui.
+esp_err_t ApiNowPlayingPost(httpd_req_t* req) {
+    char buf[512];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* t = cJSON_GetObjectItem(root, "text");
+    std::string title = (cJSON_IsString(t) && t->valuestring) ? t->valuestring : std::string();
+    cJSON_Delete(root);
+    LcdUiPushNowPlaying(title);
+    return SendJson(req, JsonOk());
+}
+
+esp_err_t ApiNowPlayingGet(httpd_req_t* req) {
+    std::string title = LcdUiGetNowPlaying();
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "text", title.c_str());
+    char* s = cJSON_PrintUnformatted(root);
+    std::string body = s ? s : "{}";
+    if (s) free(s);
+    cJSON_Delete(root);
+    return SendJson(req, body);
+}
+
 esp_err_t IndexHandler(httpd_req_t* req) {
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -1075,6 +1102,8 @@ httpd_uri_t gUris[] = {
     {"/api/ui/weather", HTTP_POST, ApiUiWeather, nullptr},
     {"/api/ui/page", HTTP_POST, ApiUiPage, nullptr},
     {"/api/ui/skill", HTTP_POST, ApiUiSkill, nullptr},
+    {"/api/nowplaying", HTTP_POST, ApiNowPlayingPost, nullptr},
+    {"/api/nowplaying", HTTP_GET, ApiNowPlayingGet, nullptr},
 };
 
 } // namespace

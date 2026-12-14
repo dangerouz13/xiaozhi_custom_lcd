@@ -1068,6 +1068,22 @@ bool FaceLcdDisplay::SetEmotion(const char* emotion) {
     return SpiLcdDisplay::SetEmotion(emotion);
 }
 
+void FaceLcdDisplay::SetChatMessage(const char* role, const char* content) {
+    SpiLcdDisplay::SetChatMessage(role, content);  // штатный рендер субтитров
+    if (content == nullptr) return;
+    static const char kPrefix[] = "Включаю ";      // реплика навыка-проигрывателя
+    const size_t plen = sizeof(kPrefix) - 1;       // длина без завершающего '\0'
+    if (strncmp(content, kPrefix, plen) != 0) return;
+    std::string title(content + plen);             // текст после «Включаю » (heap)
+    // срезаем хвостовую точку и пробельные символы (ASCII, многобайтные не трогает)
+    while (!title.empty()) {
+        const char c = title.back();
+        if (c == '.' || c == ' ' || c == '\r' || c == '\n' || c == '\t') title.pop_back();
+        else break;
+    }
+    if (!title.empty()) LcdUiPushNowPlaying(title);
+}
+
 void FaceLcdDisplay::OnBoardTouch(uint16_t raw_x, uint16_t raw_y, bool pressed) {
     if (!pressed) {
         FaceEngine::GetInstance().OnTouch(0, 0, false);

@@ -180,6 +180,11 @@ public:
     virtual void SetupUI() override;
     virtual bool SetEmotion(const char* emotion) override;
 
+    // Ловим название трека из реплики ассистента («Включаю <трек>.») и передаём
+    // его в строку «сейчас играет». Штатный рендер субтитров сохраняем, передав
+    // вызов в базовый дисплей (как SetupUI/SetEmotion выше).
+    virtual void SetChatMessage(const char* role, const char* content) override;
+
     // Тач-интерактив: перекладывает сырые координаты FT6336 в FaceEngine
     void OnBoardTouch(uint16_t raw_x, uint16_t raw_y, bool pressed);
     void MapRawTouch(uint16_t raw_x, uint16_t raw_y, int& x, int& y) const;

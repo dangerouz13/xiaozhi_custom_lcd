@@ -21,10 +21,36 @@
 #include <cstring>
 #include <stdlib.h>
 #include <atomic>
+#include <mutex>
 #include <esp_timer.h>
 #include <esp_log.h>
 
 #define TAG "LcdUI"
+
+// ---------------- «сейчас играет»: серверный тайтл ----------------
+// Пишется из httpd-таска (POST /api/nowplaying) и из SetChatMessage (display-hook),
+// читается из LVGL-таймера (TimerCb). Только данные, без LVGL-вызовов — потому
+// безопасен из любого таска под одним мьютексом.
+static std::mutex g_np_mutex;
+static std::string g_np_text;              // последнее серверное название ("" = нет)
+static uint32_t g_np_stamp_ms = 0;         // esp_timer-мс записи (для TTL 120 c)
+static constexpr uint32_t kNpTtlMs = 120000;
+
+void LcdUiPushNowPlaying(const std::string& text) {
+    std::lock_guard<std::mutex> lk(g_np_mutex);
+    if (text.empty()) {
+        g_np_text.clear();
+        g_np_stamp_ms = 0;
+    } else {
+        g_np_text = text;
+        g_np_stamp_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    }
+}
+
+std::string LcdUiGetNowPlaying() {
+    std::lock_guard<std::mutex> lk(g_np_mutex);
+    return g_np_text;
+}
 
 namespace {
 
@@ -694,6 +720,28 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_obj_center(lbl_weather_);
 
     if (!weather_on_) lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+
+    // Строка «сейчас играет»: узкая полупрозрачная полоса НАД карточкой погоды.
+    // Карточка (66 px, BOTTOM_MID y=-3) занимает низ страницы; ставим метку на
+    // 2 px выше её верха, чтобы не перекрывать ни текст погоды, ни точки-навигацию
+    // (точки — на самом низу экрана). Сверху глаза (canvas) — метка рисуется позже
+    // canvas и полупрозрачна, поэтому глаза видны сквозь неё.
+    if (lbl_nowplaying_ == nullptr) {
+        lbl_nowplaying_ = lv_label_create(tile);
+        lv_obj_set_style_text_color(lbl_nowplaying_, Col(0xDCE6F5), 0);
+        lv_obj_set_width(lbl_nowplaying_, kW - 24);
+        lv_label_set_long_mode(lbl_nowplaying_, LV_LABEL_LONG_SCROLL_CIRCULAR);
+        lv_obj_set_style_text_align(lbl_nowplaying_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_bg_color(lbl_nowplaying_, Col(0x0A0E14), 0);
+        lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
+        lv_obj_set_style_radius(lbl_nowplaying_, 8, 0);
+        lv_obj_set_style_pad_hor(lbl_nowplaying_, 6, 0);
+        lv_obj_set_style_pad_ver(lbl_nowplaying_, 2, 0);
+        lv_label_set_text(lbl_nowplaying_, "");
+        // -3 (отступ карточки) - 66 (её высота) - 2 (зазор) = -71 от низа тайла
+        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, -71);
+        lv_obj_add_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);  // пусто — не показываем
+    }
 }
 
 void LcdUI::BuildRadioPage(lv_obj_t* tile) {
@@ -1244,6 +1292,74 @@ void LcdUI::RefreshMusicWidgets() {
     }
 }
 
+// Строка «сейчас играет» на странице глаз. Вызывается из TimerCb (LVGL-поток,
+// lock уже взят). Приоритет: локальное радио -> трек SD -> эфир сервера.
+// Серверный тайтл живёт max kNpTtlMs с момента записи либо пока устройство
+// в Speaking; ушёл из Speaking — сбрасываем. Собираем в heap (std::string),
+// кадровый буфер функции держим крошечным.
+void LcdUI::RefreshNowPlaying() {
+    if (lbl_nowplaying_ == nullptr) return;
+
+    auto& r = RadioPlayer::GetInstance();
+    auto& m = SdMusic::GetInstance();
+    const bool radio = r.IsPlaying();
+    const bool music = m.IsPlaying();
+    const bool speaking =
+        (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking);
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+
+    std::string text;
+    bool show = false;
+    bool srv_shown = false;
+
+    if (radio) {
+        text = "Радио: ";
+        text += r.CurrentName();
+        show = true;
+    } else if (music) {
+        text = "Трек: ";
+        text += m.CurrentTitle();
+        show = true;
+    } else if (speaking) {
+        std::string srv;
+        uint32_t stamp = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_np_mutex);
+            srv = g_np_text;
+            stamp = g_np_stamp_ms;
+        }
+        const bool fresh = !srv.empty() && (uint32_t)(now - stamp) <= kNpTtlMs;
+        if (fresh) {
+            text = srv;
+            srv_shown = true;
+            show = true;
+        } else {
+            text = "Эфир...";
+            show = true;
+        }
+    }
+
+    // уход из режима серверного тайтла (закончился Speaking / TTL / перехватили
+    // радио или музыка) — убираем накопленное серверное название
+    if (np_server_active_ && !srv_shown) {
+        std::lock_guard<std::mutex> lk(g_np_mutex);
+        g_np_text.clear();
+        g_np_stamp_ms = 0;
+    }
+    np_server_active_ = srv_shown;
+
+    if (!show) {
+        if (!lv_obj_has_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN))
+            lv_obj_add_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    lv_obj_remove_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);
+    const char* cur = lv_label_get_text(lbl_nowplaying_);
+    if (cur == nullptr || std::strcmp(cur, text.c_str()) != 0) {
+        lv_label_set_text(lbl_nowplaying_, text.c_str());
+    }
+}
+
 void LcdUI::TimerCb(lv_timer_t* t) {
     auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
     if (!ui || ui->screen_ == nullptr) return;
@@ -1306,4 +1422,5 @@ void LcdUI::TimerCb(lv_timer_t* t) {
 
     ui->RefreshRadioWidgets();
     ui->RefreshMusicWidgets();
+    ui->RefreshNowPlaying();
 }
