@@ -14,6 +14,7 @@
 #include "weather.h"
 #include <wifi_manager.h>
 #include <board.h>
+#include "audio_codec.h"
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
