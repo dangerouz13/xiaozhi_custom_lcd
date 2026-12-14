@@ -709,7 +709,7 @@ static const SkillDef kSkills[] = {
 };
 
 void LcdUI::SkillBtnCb(lv_event_t* e) {
-    lv_obj_t* btn = lv_event_get_target(e);
+    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
     if (!btn) return;
     LcdUiTouchMark();  // не дублируем штатную реакцию платы на тап
     if (auto* def = static_cast<const SkillDef*>(lv_obj_get_user_data(btn))) {

@@ -18,8 +18,8 @@
 // текст, прогнать его через try_handle_fast_skill_sync(conn, text).
 //
 // Single point of truth для транспорта — XiaozhiSendSkillText() в .cc:
-// если в вашей ревизии xiaozhi-esp32 нет Application::GetProtocol(), замените
-// одну строку на Application::GetInstance().SendWakeWordDetected(text).
+// транспорт — публичный Application::WakeWordInvoke() (проверено на v2.6.0).
+// Если в будущей ревизии API переедет — править одну строку там.
 
 #include <string>
 

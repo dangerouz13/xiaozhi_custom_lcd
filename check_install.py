@@ -12,7 +12,7 @@ KEY_LINES = {
     "main/face/face_engine.cc": ["esp_lvgl_port.h"],
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
     "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills"],
-    "main/face/skill_launcher.cc": ["SendWakeWordDetected"],
+    "main/face/skill_launcher.cc": ["WakeWordInvoke"],
     "main/CMakeLists.txt": ["face/skill_launcher.cc"],
 }
 ap = argparse.ArgumentParser()
