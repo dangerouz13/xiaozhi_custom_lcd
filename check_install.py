@@ -12,7 +12,7 @@ KEY_LINES = {
     "main/face/face_engine.cc": ["esp_lvgl_port.h"],
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
     "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn"],
-    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/radio/btn"],
+    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill"],
     "main/face/skill_launcher.cc": ["WakeWordInvoke"],
 }
 ap = argparse.ArgumentParser()

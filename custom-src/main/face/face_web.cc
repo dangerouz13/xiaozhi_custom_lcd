@@ -226,19 +226,11 @@ function buildRadio(){
       const row=document.createElement('div'); row.className='row'; row.style.margin='4px 0';
       const b=document.createElement('button'); b.className='opt'; b.style.flex='1'; b.textContent=s.name;
       b.onclick=()=>j('/api/radio/play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})}).then(()=>buildRadio());
-      const mb=document.createElement('button'); mb.className='opt'; mb.textContent='BTN'; mb.style.width='46px';
-      mb.title='Играть эту станцию экранной кнопкой «Радио» (без сервера)';
-      mb.onclick=()=>postJson('/api/radio/btn',{index:i}).then(buildRadio);
       const d=document.createElement('button'); d.className='opt'; d.textContent='✕'; d.style.width='46px';
       d.onclick=()=>j('/api/radio/del',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({index:i})}).then(()=>buildRadio());
       if(r.playing&&r.current_index===i)b.classList.add('on');
-      if(r.btn_index===i)mb.classList.add('on');
-      row.appendChild(b); row.appendChild(mb); row.appendChild(d); list.appendChild(row);
+      row.appendChild(b); row.appendChild(d); list.appendChild(row);
     });
-    const bo=document.createElement('button'); bo.className='opt'; bo.textContent='BTN ✕ — кнопка «Радио» работает как голосовой скилл';
-    bo.onclick=()=>postJson('/api/radio/btn',{index:-1}).then(buildRadio);
-    if(r.btn_index==null||r.btn_index<0)bo.classList.add('on');
-    list.appendChild(bo);
     document.getElementById('radioState').textContent=r.playing?('Играет: '+r.current):'Остановлено';
     document.getElementById('volIn').value=r.volume||80;
     document.getElementById('volVal').textContent=(r.volume||80)+'%';
@@ -320,7 +312,7 @@ document.getElementById('camSnap').onclick=()=>{
    j(api,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({value:on})}).then(load)}});
 
 const PAGE_NAMES=['Глаза','Радио','Музыка','Скиллы'];
-const SKILL_NAMES=['Радио','Волна','Музыка','Сказки','Погода','Новости','Стоп'];
+const SKILL_NAMES=['Волна','Музыка','Сказки','Погода','Новости','Стоп'];
 function postJson(u,b){return j(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})}
 function sysVol(v){postJson('/api/volume',{value:v}).then(sysVolReload)}
 function sysVolStep(d){postJson('/api/volume',{delta:d}).then(sysVolReload)}
@@ -612,11 +604,6 @@ esp_err_t ApiRadioStatus(httpd_req_t* req) {
     cJSON_AddNumberToObject(root, "current_index", radio().CurrentIndex());
     cJSON_AddStringToObject(root, "current", radio().CurrentName().c_str());
     cJSON_AddNumberToObject(root, "volume", radio().Volume());
-    {
-        // станции, назначенные экранной кнопке «Радио» (-1 — голосовой скилл)
-        Settings s("radio", true);
-        cJSON_AddNumberToObject(root, "btn_index", (int)s.GetInt("btn", -1));
-    }
     cJSON* arr = cJSON_AddArrayToObject(root, "stations");
     for (auto& st : radio().GetStations()) {
         cJSON* item = cJSON_CreateObject();
@@ -683,22 +670,6 @@ esp_err_t ApiRadioDel(httpd_req_t* req) {
     cJSON_Delete(root);
     return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"не удалено\"}");
 }
-
-// Назначить экранной кнопке «Радио» станцию для локального воспроизведения
-// (индекс из /api/radio). index = -1 — снять, кнопка снова шлёт скилл на сервер.
-esp_err_t ApiRadioBtn(httpd_req_t* req) {
-    char buf[128];
-    cJSON* root;
-    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
-    const cJSON* idx = cJSON_GetObjectItem(root, "index");
-    if (cJSON_IsNumber(idx)) {
-        Settings s("radio", true);
-        s.SetInt("btn", (int32_t)idx->valuedouble);
-    }
-    cJSON_Delete(root);
-    return SendJson(req, JsonOk());
-}
-
 
 // ---------------- интернет-треки (mp3/aac по прямой ссылке) ----------------
 
@@ -1104,7 +1075,6 @@ httpd_uri_t gUris[] = {
     {"/api/ui/weather", HTTP_POST, ApiUiWeather, nullptr},
     {"/api/ui/page", HTTP_POST, ApiUiPage, nullptr},
     {"/api/ui/skill", HTTP_POST, ApiUiSkill, nullptr},
-    {"/api/radio/btn", HTTP_POST, ApiRadioBtn, nullptr},
 };
 
 } // namespace
