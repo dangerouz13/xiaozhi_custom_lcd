@@ -134,16 +134,7 @@ cp server/patch_skill_button.py <repo>/server/custom_src/
 # и в server/Dockerfile рядом с остальными: python3 /opt/patch_skill_button.py
 ```
 
-**Два допущения по API прошивки (проверить на своей базе).** `custom-src` не
-собирается здесь (нет ESP-IDF/базы), поэтому две вещи сверяются с вашей
-ревизией xiaozhi-esp32 v2.6.0; обе изолированы и правятся в одном месте:
-
-- `skill_launcher.cc`: отправка — `Application::GetInstance().GetProtocol().
-  SendWakeWordDetected(text)`. Если `GetProtocol()` закрыт, замените на
-  `Application::GetInstance().SendWakeWordDetected(text)`.
-- `skill_launcher.cc`: маршалинг на главный цикл — `Application::GetInstance().
-  Schedule(...)`. Если метода нет — уберите обёртку `PostToApp` и вызывайте
-  `XiaozhiSendSkillText` напрямую.
+**Транспорт прошитой части.** Фраза уходит публичным `Application::WakeWordInvoke(text)` — штатным потокобезопасным входом wake-word (проверено по `main/application.h` v2.6.0; публичного `GetProtocol()` у `Application` нет, а прошивка собирается с `-fno-exceptions` — никакого try/catch). Внутри он шлёт тот самый `listen/detect` с текстом. Как и при голосовом детекте, если ассистент занят (говорит/слушает), нажатие кнопки может быть проигнорировано — это штатное поведение wake-word.
 
 ## Установка
 
@@ -162,13 +153,22 @@ v2.6.0 + правки, поэтому слияние конфликтов не �
 ### Вариант Б: вручную
 Скопируйте содержимое `custom-src/` поверх корня клонированного репозитория.
 
+### Новое в r21
+
+1. Исправлена сборка по первому прогону на ESP-IDF 6.1.1 / базе v2.6.0: `Application::GetProtocol()` в API не существует — транспорт переключён на публичный `Application::WakeWordInvoke(phrase)`, тот же путь, что голосовой wake-word (внутри шлёт `listen/detect` с текстом, серверный патч не меняется).
+2. Убран try/catch в `skill_launcher.cc`: прошивка собирается с `-fno-exceptions`, любой handle-код там запрещён; вызов WakeWordInvoke не бросает.
+3. Убрана обёртка PostToApp/Schedule: `WakeWordInvoke` потокобезопасен (event-based, как `ToggleChatState`), колбэк кнопки зовёт его напрямую из потока LVGL.
+4. `SkillBtnCb`: в LVGL 9 `lv_event_get_target()` возвращает `void*` — добавлен `static_cast<lv_obj_t*>` (иначе `invalid conversion from 'void*' to 'lv_obj_t*'`).
+5. `check_install.py`: маркер проверки установки `skill_launcher.cc` переведён с `SendWakeWordDetected` на `WakeWordInvoke`.
+6. Проверено на железе: сборка проходит, прошивка работает — версия r21 подтверждена.
+
 ### Новое в r20
 
 1. Экранные кнопки скиллов — 4-я страница в свайп-листании (глаза → радио → музыка → скиллы). Крупные кнопки Радио, Волна, Музыка, Сказки, Погода, Новости и красная «Стоп». Нажатие отправляет фразу на сервер как «распознанную» штатным каналом wake-word detect (`{"type":"listen","state":"detect","text":"включи радио"}`) — серверный мост быстрых скиллов запускает скилл до LLM. Новые файлы `main/face/skill_launcher.{h,cc}`, страница `BuildSkillPage` и обработчик `SkillBtnCb` в `main/face/lcd_ui.cc`, файл добавлен в `main/CMakeLists.txt`.
 2. Пагинатор экрана освобождён от хардкода «3 страницы»: в `lcd_ui.cc` введена константа `kPageCount`, массивы `tiles_[]`/`dots_[]` и все циклы листания используют её. Добавление страницы теперь = `kPageCount` + билдер страницы.
 3. Сервер: идемпотентный патч `server/patch_skill_button.py` — в обработчике `listen` при `state=="detect"` с непустым `text` фраза прогоняется через `try_handle_fast_skill_sync(conn, text)`; необработанные фразы логируются на уровне INFO и штатно уходят в чат. Ставится в образ сервера после `patch_listen_handler.py` (общий якорь).
 4. Кнопка «Стоп» не дублирует текстовую фразу — маршрутизируется через `SkillLauncher::StopAll()` (кросс-стоп всех играющих скиллов), в сетке кнопок выделена красным.
-5. Чистка поставки: удалены устаревшие `patches/` (diff-патчи 001/004 разошлись с фактическим `custom-src` и вводили в заблуждение) и пустой неиспользуемый `page.html`; `check_install.py` проверяет теперь и новые признаки (BuildSkillPage/kSkills, SendWakeWordDetected, face/skill_launcher.cc в CMakeLists); в README описаны обязательная установка серверного патча и два допущения по API прошивки (`GetProtocol()`, `Schedule()`) с путями отхода.
+5. Чистка поставки: удалены устаревшие `patches/` (diff-патчи 001/004 разошлись с фактическим `custom-src` и вводили в заблуждение) и пустой неиспользуемый `page.html`; `check_install.py` проверяет теперь и новые признаки (BuildSkillPage/kSkills, SendWakeWordDetected, face/skill_launcher.cc в CMakeLists); в README описаны обязательная установка серверного патча и транспортную схему `WakeWordInvoke` (`listen/detect` с текстом).
 
 ### Новое в r19
 
