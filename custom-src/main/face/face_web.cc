@@ -879,8 +879,11 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         skills += (i ? "," : "");
         skills += ui.IsSkillOn(i) ? "1" : "0";
     }
-    char out[1280];
-    snprintf(out, sizeof(out),
+    // httpd-таск имеет маленький стек, а -Werror=frame-larger-than=1536 режет
+    // кадровые буферы. Собираем JSON в heap (std::string), чтобы кадр функции
+    // оставался маленьким; формат и набор полей не меняем.
+    std::string out(1280, '\0');
+    int n = snprintf(&out[0], out.size(),
         "{\"city\":\"%s\",\"bg\":%d,"
         "\"eyes\":{\"x\":%d,\"y\":%d,\"suppressed\":%s},"
         "\"touch\":{\"dx\":%d,\"dy\":%d,\"flipx\":%s,\"flipy\":%s},"
@@ -900,6 +903,8 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         r.IsPlaying() ? "true" : "false", r.CurrentIndex(),
         SysVolumeGet(), ui.IsWallOn() ? "true" : "false",
         ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str());
+    if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
+    out.resize((size_t)n);
     return SendJson(req, out);
 }
 
