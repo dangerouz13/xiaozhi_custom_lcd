@@ -62,7 +62,7 @@ public:
     bool IsPageOn(int idx);
     bool IsSkillOn(int idx);
     int VisiblePageCount();
-    void SetWallOn(bool on);        // false — фон сплошной тёмный, без градиента
+    void SetWallOn(bool on);        // false — сплошной белый фон как в сток-прошивке
     void SetWeatherOn(bool on);     // карточка погоды на странице глаз
     bool SetPageOn(int idx, bool on);  // false, если просят скрыть единственную видимую
     bool SetSkillOn(int idx, bool on); // перестраивает страницу скиллов
@@ -101,6 +101,8 @@ private:
     void BuildMusicPage(lv_obj_t* tile);
     void BuildSkillPage(lv_obj_t* tile);   // кнопки запуска серверных скиллов
     void ApplyBackground();
+    void ApplyFgPalette();  // foreground (глаза/карточки/точки) под белый фон при wall OFF
+    uint32_t FgText() const;  // цвет текста на фоне страниц: белый на градиенте, тёмный на белом
     void UpdateDots();
     void LoadUiPrefs();   // ленивая загрузка NVS «ui» в кэш видимости
     void LayoutDots();    // расстановка и видимость точек-навигации

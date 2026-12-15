@@ -61,6 +61,11 @@ public:
     void SetSuppressed(bool on);
     bool IsSuppressed() const { return suppressed_; }
 
+    // Белый фон страницы (заставка выключена, как в сток-прошивке): цвет глаз
+    // и частиц затемняется к тому же тону, иначе светлые цвета «растворяются».
+    // Меняется из LcdUI::ApplyFgPalette (старт + веб-переключение).
+    void SetOnWhiteBackground(bool on) { on_white_ = on; }
+
     // Пробуждение (после сна или из дремоты): wake_up + happy
     void Wake();
 
@@ -164,6 +169,7 @@ private:
     uint8_t prev_brightness_ = 100;
     bool media_playing_ = false;
     bool headphones_on_ = false;
+    bool on_white_ = false;
 };
 
 // Дисплей-подкласс: штатный SPI-дисплей + движок глаз + маппинг тача

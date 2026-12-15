@@ -570,6 +570,9 @@ void FaceEngine::RenderPose(const FacePose& p) {
         eye_rgb = eye_color_;
     }
     eye_argb_ = Rgb888ToArgb(eye_rgb);
+    // на белом фоне светлые тона (0x38BCFF, жёлтый 0xFFD23F и т.п.) нечитаемы —
+    // берём тот же тон вдвое темнее; контур/брови наследуются от eye_argb_
+    if (on_white_) eye_argb_ = ScaleColor(eye_argb_, 0.55f);
 
     float tilt_off = sinf(p.tilt) * kEyeGap;
 
@@ -843,6 +846,7 @@ void FaceEngine::DrawParticles() {
     for (int i = 0; i < particle_count_; ++i) {
         const Particle& q = particles_[i];
         uint32_t c = q.color;
+        if (on_white_) c = ScaleColor(c, 0.55f);  // частицы видны на белом фоне
         float s = q.size * q.life;
         switch (q.type) {
             case 0: case 3: // капли

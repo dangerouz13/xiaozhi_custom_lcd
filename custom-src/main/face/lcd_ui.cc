@@ -75,6 +75,10 @@ const uint32_t kBgs[8][2] = {
 
 lv_color_t Col(uint32_t v) { return lv_color_hex(v); }
 
+// Заставка выключена: белый фон как в стоковой прошивке + тёмный foreground
+constexpr uint32_t kNoWallBg = 0xFFFFFF;
+constexpr uint32_t kNoWallFg = 0x10161F;
+
 lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
     lv_obj_t* l = lv_label_create(parent);
     lv_obj_set_style_text_color(l, Col(color), 0);
@@ -749,7 +753,7 @@ void LcdUI::BuildRadioPage(lv_obj_t* tile) {
     lv_obj_set_pos(title, 8, 6);
 
     // станция — крупно и по центру, как в плейере
-    lbl_radio_state_ = NewLabel(tile, "Остановлено", 0xFFFFFF);
+    lbl_radio_state_ = NewLabel(tile, "Остановлено", FgText());
     lv_obj_set_pos(lbl_radio_state_, 8, 34);
     lv_obj_set_width(lbl_radio_state_, kW - 16);
     lv_label_set_long_mode(lbl_radio_state_, LV_LABEL_LONG_DOT);
@@ -929,9 +933,9 @@ void LcdUI::SetBackground(int preset) {
 void LcdUI::ApplyBackground() {
     if (screen_ == nullptr) return;
     LoadUiPrefs();
-    // заставка выключена — сплошной почти-чёрный фон вместо градиента
+    // заставка выключена — сплошной белый фон как в стоковой прошивке
     uint32_t c1 = kBgs[bg_preset_][0], c2 = kBgs[bg_preset_][1];
-    if (!wall_on_) { c1 = c2 = 0x05070D; }
+    if (!wall_on_) { c1 = c2 = kNoWallBg; }
     // высота страниц (26+190) меньше высоты дисплея (240): снизу оставалась
     // полоса ~24 px с дефолтным серым фоном LVGL. Красим весь экран верхним
     // цветом пресета — полоса уходит.
@@ -944,7 +948,24 @@ void LcdUI::ApplyBackground() {
         lv_obj_set_style_bg_grad_dir(tiles_[i], LV_GRAD_DIR_VER, 0);
         lv_obj_set_style_bg_opa(tiles_[i], LV_OPA_COVER, 0);
     }
+    ApplyFgPalette();
 }
+
+// Палитра foreground под белый фон (заставка выключена). В ветке wall_on_
+// возвращаем исходные значения — градиентный режим остаётся пиксель-в-пиксель
+// прежним. Вызывается из ApplyBackground: и при старте, и при веб-переключении.
+void LcdUI::ApplyFgPalette() {
+    FaceEngine::GetInstance().SetOnWhiteBackground(!wall_on_);
+    if (weather_card_ != nullptr) {
+        lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_COVER, 0);
+    }
+    if (lbl_nowplaying_ != nullptr) {
+        lv_obj_set_style_bg_opa(lbl_nowplaying_, wall_on_ ? LV_OPA_60 : LV_OPA_COVER, 0);
+    }
+    UpdateDots();
+}
+
+uint32_t LcdUI::FgText() const { return wall_on_ ? 0xFFFFFF : kNoWallFg; }
 
 void LcdUI::GoToPage(int idx) {
     LoadUiPrefs();
@@ -960,9 +981,13 @@ void LcdUI::GoToPage(int idx) {
 }
 
 void LcdUI::UpdateDots() {
+    LoadUiPrefs();
+    // активная точка белая только на тёмном градиенте; на белом фоне белизна
+    // невидима — берём тот же тёмный foreground, что и для текста
+    const uint32_t active = wall_on_ ? 0xFFFFFF : kNoWallFg;
     for (int i = 0; i < kPageCount; ++i) {
         if (!dots_[i] || page_hidden(i)) continue;
-        lv_obj_set_style_bg_color(dots_[i], Col(i == page_ ? 0xFFFFFF : 0x556077), 0);
+        lv_obj_set_style_bg_color(dots_[i], Col(i == page_ ? active : 0x556077), 0);
     }
 }
 
@@ -1236,7 +1261,7 @@ void LcdUI::RefreshRadioWidgets() {
             lv_obj_set_style_text_color(lbl_radio_state_, Col(0x2BE864), 0);
             lv_label_set_text(lbl_radio_state_, r.CurrentName().c_str());
         } else {
-            lv_obj_set_style_text_color(lbl_radio_state_, Col(0xFFFFFF), 0);
+            lv_obj_set_style_text_color(lbl_radio_state_, Col(FgText()), 0);
             lv_label_set_text(lbl_radio_state_, "Остановлено");
         }
     }
