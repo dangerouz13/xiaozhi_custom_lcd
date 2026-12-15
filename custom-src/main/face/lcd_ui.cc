@@ -1504,10 +1504,14 @@ void LcdUI::TimerCb(lv_timer_t* t) {
     if (ui->lbl_weather_ && ui->weather_on_) {
         if (w.valid) {
             char s[192];
+            char t_now[8], t_min[8], t_max[8];
+            WeatherTempDeg(t_now, sizeof(t_now), w.temp);
+            WeatherTempDeg(t_min, sizeof(t_min), w.temp_min);
+            WeatherTempDeg(t_max, sizeof(t_max), w.temp_max);
             // город берём из того же снимка, что и температура (w.city)
-            snprintf(s, sizeof(s), "%s\n%+.0f°, %s\nмин %+.0f° / макс %+.0f°, влажн. %d%%",
-                     w.city.c_str(),
-                     w.temp, Weather::CodeToRu(w.code), w.temp_min, w.temp_max, w.humidity);
+            snprintf(s, sizeof(s), "%s\n%s°, %s\nмин %s° / макс %s°, влажн. %d%%",
+                     w.city.c_str(), t_now,
+                     Weather::CodeToRu(w.code), t_min, t_max, w.humidity);
             lv_label_set_text(ui->lbl_weather_, s);
         } else {
             lv_label_set_text(ui->lbl_weather_, "погода загружается...");

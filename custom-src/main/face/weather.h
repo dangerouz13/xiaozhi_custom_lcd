@@ -5,9 +5,19 @@
 // городу, поэтому у каждого города свои данные. Экран показывает города по
 // очереди (ротация), эндпоинты веба отдают данные текущего города.
 
+#include <math.h>
+#include <stdio.h>
 #include <string>
 #include <vector>
 #include <mutex>
+
+// Представление °C для экрана/веба: одно округление к целому, знак по итоговому
+// числу, поэтому при -0.5..0 печатается «0», а не «-0» (сигнатура %+.0f брала
+// знак из исходного float — получалось «-0°»). Хранимые значения не меняются.
+inline void WeatherTempDeg(char* buf, size_t cap, float t) {
+    int v = (int)lroundf(t);
+    snprintf(buf, cap, "%s%d", v > 0 ? "+" : (v < 0 ? "-" : ""), v < 0 ? -v : v);
+}
 
 struct WeatherInfo {
     bool valid = false;
