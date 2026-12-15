@@ -123,6 +123,9 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
       <button class="go" id="sysVolUp">+10%</button>
       <input type="range" id="sysVolIn" min="0" max="100" step="10" value="70" style="flex:1">
       <span style="color:var(--mut);font-size:13px">общая громкость динамика</span></div>
+    <div class="row"><span style="min-width:150px">Яркость экрана</span>
+      <input type="range" id="scrBrightIn" min="0" max="100" step="5" value="100" style="flex:1">
+      <span id="scrBrightVal" style="min-width:56px;text-align:center">100%</span></div>
   </div>
   <div class="card"><h2>Экран и погода</h2>
     <div class="row"><label class="swl" style="min-width:280px">Город
@@ -268,6 +271,7 @@ document.getElementById('wthrOn').onclick=()=>postJson('/api/ui/weather',{on:!do
 document.getElementById('sysVolDown').onclick=()=>sysVolStep(-10);
 document.getElementById('sysVolUp').onclick=()=>sysVolStep(10);
 document.getElementById('sysVolIn').onchange=()=>sysVol(parseInt(document.getElementById('sysVolIn').value,10));
+document.getElementById('scrBrightIn').onchange=()=>scrBright(parseInt(document.getElementById('scrBrightIn').value,10));
 document.getElementById('calDx').oninput=()=>{document.getElementById('calDxv').textContent=document.getElementById('calDx').value};
 document.getElementById('calDy').oninput=()=>{document.getElementById('calDyv').textContent=document.getElementById('calDy').value};
 document.getElementById('calApply').onclick=()=>{
@@ -319,8 +323,13 @@ function sysVolStep(d){postJson('/api/volume',{delta:d}).then(sysVolReload)}
 function sysVolShow(v){if(v==null)v=70;document.getElementById('sysVolVal').textContent=v+'%';document.getElementById('sysVolIn').value=v}
 function sysVolReload(r){if(r&&r.error)return;sysVolShow(r&&r.value!=null?r.value:st_vol_cache)}
 let st_vol_cache=70;
+function scrBright(v){postJson('/api/brightness',{value:v}).then(scrBrightReload)}
+function scrBrightShow(v){if(v==null)v=100;document.getElementById('scrBrightVal').textContent=v+'%';document.getElementById('scrBrightIn').value=v}
+function scrBrightReload(r){if(r&&r.error)return;scrBrightShow(r&&r.value!=null?r.value:st_bright_cache)}
+let st_bright_cache=100;
 function applyScreenCfg(r){
   st_vol_cache=(r.volume==null)?70:r.volume; sysVolShow(st_vol_cache);
+  st_bright_cache=(r.brightness==null)?100:r.brightness; scrBrightShow(st_bright_cache);
   document.getElementById('wallOn').classList.toggle('on',r.wall_on!==false);
   document.getElementById('wthrOn').classList.toggle('on',r.weather_on!==false);
   const pb=document.getElementById('pageBtns');
@@ -594,6 +603,31 @@ esp_err_t ApiVolumeSet(httpd_req_t* req) {
     return SendJson(req, out);
 }
 
+// ---------------- яркость экрана ----------------
+// value — абсолютное значение; delta — шаг; clamp 0..100 (как /api/volume).
+
+esp_err_t ApiBrightnessGet(httpd_req_t* req) {
+    char out[48];
+    snprintf(out, sizeof(out), "{\"value\":%d}", FaceWebBrightnessGet());
+    return SendJson(req, out);
+}
+
+esp_err_t ApiBrightnessSet(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    const cJSON* v = cJSON_GetObjectItem(root, "value");
+    const cJSON* d = cJSON_GetObjectItem(root, "delta");
+    int nv = FaceWebBrightnessGet();
+    if (cJSON_IsNumber(v)) nv = (int)v->valuedouble;
+    else if (cJSON_IsNumber(d)) nv += (int)d->valuedouble;
+    cJSON_Delete(root);
+    nv = FaceWebBrightnessApply(nv);
+    char out[64];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"value\":%d}", nv);
+    return SendJson(req, out);
+}
+
 // ---------------- радио ----------------
 
 RadioPlayer& radio() { return RadioPlayer::GetInstance(); }
@@ -862,7 +896,7 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         "\"tmin\":%.1f,\"tmax\":%.1f,\"desc\":\"%s\"},"
         "\"music\":{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"index\":%d,\"title\":\"%s\",\"eq\":[%d,%d,%d]},"
         "\"radio\":{\"playing\":%s,\"current\":%d},"
-        "\"volume\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s]}",
+        "\"volume\":%d,\"brightness\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s]}",
         w.GetCity().c_str(), ui.GetBackground(), ex, ey,
         FaceEngine::GetInstance().IsSuppressed() ? "true" : "false",
         tdx, tdy, tfx ? "true" : "false", tfy ? "true" : "false",
@@ -872,7 +906,7 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         m.IsPlaying() ? "true" : "false", m.CurrentIndex(),
         m.CurrentTitle().c_str(), m.Eq(0), m.Eq(1), m.Eq(2),
         r.IsPlaying() ? "true" : "false", r.CurrentIndex(),
-        SysVolumeGet(), ui.IsWallOn() ? "true" : "false",
+        SysVolumeGet(), FaceWebBrightnessGet(), ui.IsWallOn() ? "true" : "false",
         ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str());
     if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
     out.resize((size_t)n);
@@ -1098,6 +1132,8 @@ httpd_uri_t gUris[] = {
     {"/api/ui/touch_auto", HTTP_POST, ApiUiTouchAuto, nullptr},
     {"/api/volume", HTTP_GET, ApiVolumeGet, nullptr},
     {"/api/volume", HTTP_POST, ApiVolumeSet, nullptr},
+    {"/api/brightness", HTTP_GET, ApiBrightnessGet, nullptr},
+    {"/api/brightness", HTTP_POST, ApiBrightnessSet, nullptr},
     {"/api/ui/wall", HTTP_POST, ApiUiWall, nullptr},
     {"/api/ui/weather", HTTP_POST, ApiUiWeather, nullptr},
     {"/api/ui/page", HTTP_POST, ApiUiPage, nullptr},
@@ -1107,6 +1143,39 @@ httpd_uri_t gUris[] = {
 };
 
 } // namespace
+
+// ---------------- яркость экрана (экспорт для платы) ----------------
+// Подсветка ILI9341 — ШИМ: PwmBacklight(DISPLAY_BACKLIGHT_PIN=GPIO45,
+// инверсия false, 25 кГц, LEDC timer0/ch0, 10 бит) из boards/common/backlight.cc.
+// Здесь только NVS «ui»/«bright» (0..100) + вызов Backlight::SetBrightness.
+// Аппаратный минимум: выход не инвертирован, duty 0 = чёрный экран, поэтому
+// 0 трактуем как минимальный видимый уровень, а не как «выключено».
+
+int FaceWebBrightnessGet() {
+    Settings s("ui", true);
+    int v = (int)s.GetInt("bright", 100);
+    return v < 0 ? 0 : (v > 100 ? 100 : v);
+}
+
+static int BrightnessHardwareLevel(int v) {
+    return v < 5 ? 5 : v;
+}
+
+int FaceWebBrightnessApply(int value) {
+    value = value < 0 ? 0 : (value > 100 ? 100 : value);
+    Settings s("ui", true);
+    s.SetInt("bright", value);
+    if (auto* bl = Board::GetInstance().GetBacklight()) {
+        bl->SetBrightness((uint8_t)BrightnessHardwareLevel(value));
+    }
+    return value;
+}
+
+void FaceWebBrightnessRestore() {
+    if (auto* bl = Board::GetInstance().GetBacklight()) {
+        bl->SetBrightness((uint8_t)BrightnessHardwareLevel(FaceWebBrightnessGet()));
+    }
+}
 
 FaceWeb& FaceWeb::GetInstance() {
     static FaceWeb inst;

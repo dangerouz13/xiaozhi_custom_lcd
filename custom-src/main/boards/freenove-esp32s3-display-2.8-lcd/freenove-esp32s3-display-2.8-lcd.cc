@@ -303,7 +303,9 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeFaceStack();
-        GetBacklight()->SetBrightness(100);
+        // Яркость из NVS («ui»/«bright», дефолт 100 — как прежний фиксированный
+        // SetBrightness(100)); первый вызов GetBacklight() поднимает LEDC-ШИМ.
+        FaceWebBrightnessRestore();
     }
 
     virtual Led *GetLed() override {

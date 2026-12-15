@@ -25,3 +25,12 @@ private:
     std::atomic<bool> running_{false};
     void* server_ = nullptr;
 };
+
+// Яркость подсветки экрана (веб-эндпоинт /api/brightness). Источник истины —
+// NVS «ui» ключ «bright» (0..100). Экспортировано для платы: код платы
+// вызывает FaceWebBrightnessRestore() сразу после инициализации LEDC-ШИМ.
+int FaceWebBrightnessGet();
+// Clamp 0..100, запись в NVS и применение к ШИМ; возвращает сохранённое значение.
+int FaceWebBrightnessApply(int value);
+// Только применить сохранённое значение к ШИМ (NVS не трогаем) — для старта платы.
+void FaceWebBrightnessRestore();
