@@ -530,19 +530,26 @@ FaceEngine& face() { return FaceEngine::GetInstance(); }
 
 esp_err_t ApiStatus(httpd_req_t* req) {
     auto& cam = IpCamera::GetInstance();
-    char out[512];
-    snprintf(out, sizeof(out),
+    // emotion/scene/camera_url — свободный текст из POST веба (url камеры до
+    // 500 символов): кавычка или слэш ломали разбор ответа браузером, поэтому
+    // строки экранируем. Буфер в куче (тот же приём, что /api/ui/status): после
+    // экранирования url вдвое длиннее, а кадр таска httpd маленький.
+    std::string emo_js = JsonStr(face().CurrentEmotion());
+    std::string scene_js = JsonStr(face().CurrentScene());
+    std::string color_js = JsonStr(face().EyeColorName());
+    std::string url_js = JsonStr(cam.GetUrl());
+    std::string out(1536, '\0');
+    int n = snprintf(&out[0], out.size(),
         "{\"enabled\":%s,\"idle_cycle\":%s,\"night_dimming\":%s,"
-        "\"emotion\":\"%s\",\"scene\":\"%s\",\"color_name\":\"%s\","
-        "\"camera_url\":\"%s\",\"uptime\":%u}",
+        "\"emotion\":%s,\"scene\":%s,\"color_name\":%s,"
+        "\"camera_url\":%s,\"uptime\":%u}",
         face().IsEnabled() ? "true" : "false",
         face().IsIdleCycle() ? "true" : "false",
         face().IsNightDimming() ? "true" : "false",
-        face().CurrentEmotion().c_str(),
-        face().CurrentScene().c_str(),
-        face().EyeColorName().c_str(),
-        cam.GetUrl().c_str(),
+        emo_js.c_str(), scene_js.c_str(), color_js.c_str(), url_js.c_str(),
         (unsigned)(esp_timer_get_time() / 1000000));
+    if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
+    out.resize((size_t)n);
     return SendJson(req, out);
 }
 
@@ -1081,7 +1088,15 @@ esp_err_t ApiUiBg(httpd_req_t* req) {
     char buf[128];
     cJSON* root = nullptr;
     if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
-    int preset = (int)cJSON_GetObjectItem(root, "preset")->valueint;
+    // без поля preset (или не число) GetObjectItem возвращает nullptr —
+    // разыменование валило прошивку
+    const cJSON* preset_item = cJSON_GetObjectItem(root, "preset");
+    if (!cJSON_IsNumber(preset_item)) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return SendJson(req, JsonErr("нет числа preset"));
+    }
+    int preset = (int)preset_item->valuedouble;
     cJSON_Delete(root);
     lvgl_port_lock(3000);
     LcdUI::GetInstance().SetBackground(preset);
@@ -1154,8 +1169,16 @@ esp_err_t ApiUiEyes(httpd_req_t* req) {
     char buf[128];
     cJSON* root = nullptr;
     if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
-    int x = (int)cJSON_GetObjectItem(root, "x")->valueint;
-    int y = (int)cJSON_GetObjectItem(root, "y")->valueint;
+    // то же, что у preset: без полей x/y GetObjectItem возвращает nullptr
+    const cJSON* xi = cJSON_GetObjectItem(root, "x");
+    const cJSON* yi = cJSON_GetObjectItem(root, "y");
+    if (!cJSON_IsNumber(xi) || !cJSON_IsNumber(yi)) {
+        cJSON_Delete(root);
+        httpd_resp_set_status(req, "400 Bad Request");
+        return SendJson(req, JsonErr("нужны числа x и y"));
+    }
+    int x = (int)xi->valuedouble;
+    int y = (int)yi->valuedouble;
     cJSON_Delete(root);
     lvgl_port_lock(3000);
     if (x < 0) {
@@ -1185,17 +1208,23 @@ esp_err_t ApiMusicEq(httpd_req_t* req) {
 
 esp_err_t ApiMusicStatus(httpd_req_t* req) {
     auto& m = SdMusic::GetInstance();
-    char out[512];
-    snprintf(out, sizeof(out),
+    // название трека — свободный текст (имя файла на SD, серверный nowplaying):
+    // кавычка в нём ломала разбор ответа. Экранируем; буфер в куче, как в
+    // /api/ui/status (кадр таска httpd маленький, -Werror=frame-larger-than=1536).
+    std::string title_js = JsonStr(m.CurrentTitle());
+    std::string out(1024, '\0');
+    int n = snprintf(&out[0], out.size(),
         "{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"paused\":%s,\"index\":%d,"
-        "\"title\":\"%s\",\"pos\":%d,\"dur\":%d,\"shuffle\":%s,\"repeat\":%s,"
+        "\"title\":%s,\"pos\":%d,\"dur\":%d,\"shuffle\":%s,\"repeat\":%s,"
         "\"eq\":[%d,%d,%d]}",
         m.IsMounted() ? "true" : "false", m.FileCount(),
         m.IsPlaying() ? "true" : "false", m.IsPaused() ? "true" : "false",
-        m.CurrentIndex(), m.CurrentTitle().c_str(),
+        m.CurrentIndex(), title_js.c_str(),
         m.PositionSec(), m.DurationSec(),
         m.Shuffle() ? "true" : "false", m.Repeat() ? "true" : "false",
         m.Eq(0), m.Eq(1), m.Eq(2));
+    if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
+    out.resize((size_t)n);
     return SendJson(req, out);
 }
 
