@@ -651,8 +651,14 @@ void LcdUI::BuildWeatherScene(lv_obj_t* tile) {
     lv_obj_set_style_text_font(lbl_big_clock_, &lv_font_montserrat_28, 0);
 #endif
 
+    // Подпись над сценой — НАЗВАНИЕ ГОРОДА (условие погоды и так видно в
+    // карточке и по самой сцене). Длинные названия режем многоточием, чтобы
+    // строка всегда оставалась однострочной и не сдвигала сцену.
     lbl_scene_desc_ = NewLabel(scene_area_, "", 0xBFC9D9);
     lv_obj_align(lbl_scene_desc_, LV_ALIGN_TOP_MID, 0, 44);
+    lv_obj_set_width(lbl_scene_desc_, kW - 24);
+    lv_label_set_long_mode(lbl_scene_desc_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(lbl_scene_desc_, LV_TEXT_ALIGN_CENTER, 0);
 
     scene_kind_ = -1;
     RebuildScene(SceneKind(Weather::GetInstance().Get().code));
@@ -687,8 +693,13 @@ void LcdUI::RebuildScene(int kind) {
     lv_obj_set_style_bg_opa(scene_area_, wall_on_ ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     if (lbl_big_clock_) lv_obj_set_style_text_color(lbl_big_clock_, Col(FgText()), 0);
     if (lbl_scene_desc_) {
-        lv_obj_set_style_text_color(lbl_scene_desc_, Col(wall_on_ ? 0xBFC9D9 : kNoWallFg), 0);
-        lv_label_set_text(lbl_scene_desc_, SceneDesc(kind));
+        // тон подписи — общий с остальными адаптивными надписями (белый под
+        // градиентом, тёмный на белых обоях)
+        lv_obj_set_style_text_color(lbl_scene_desc_, Col(FgText()), 0);
+        std::string city = Weather::GetInstance().GetCity();
+        const char* text = city.empty() ? SceneDesc(kind) : city.c_str();
+        lv_label_set_text(lbl_scene_desc_, text);
+        scene_city_ = text;
     }
 
     switch (kind) {
@@ -1448,13 +1459,21 @@ void LcdUI::TimerCb(lv_timer_t* t) {
         strftime(s, sizeof(s), "%H:%M", &lt);
         lv_label_set_text(ui->lbl_time_, s);
     }
+    // Один снимок на весь тик: данные и подпись города всегда из одного города,
+    // иначе при смене города карточка и подпись могли разойтись на один тик
+    auto w = Weather::GetInstance().Get();
     if (ui->scene_area_ != nullptr) {
         if (ui->lbl_big_clock_ != nullptr) {
             char s[8];
             strftime(s, sizeof(s), "%H:%M", &lt);
             lv_label_set_text(ui->lbl_big_clock_, s);
         }
-        ui->RebuildScene(SceneKind(Weather::GetInstance().Get().code));
+        ui->RebuildScene(SceneKind(w.code));
+        // ротация городов: подпись меняем только когда сменился текущий город
+        if (ui->lbl_scene_desc_ != nullptr && !w.city.empty() && w.city != ui->scene_city_) {
+            ui->scene_city_ = w.city;
+            lv_label_set_text(ui->lbl_scene_desc_, w.city.c_str());
+        }
     }
 
     // Wi-Fi: полоски по уровню сигнала
@@ -1482,12 +1501,12 @@ void LcdUI::TimerCb(lv_timer_t* t) {
     }
 
     // погода: подробности на странице глаз (карточку можно скрыть из веба)
-    auto w = Weather::GetInstance().Get();
     if (ui->lbl_weather_ && ui->weather_on_) {
         if (w.valid) {
-            char s[160];
+            char s[192];
+            // город берём из того же снимка, что и температура (w.city)
             snprintf(s, sizeof(s), "%s\n%+.0f°, %s\nмин %+.0f° / макс %+.0f°, влажн. %d%%",
-                     Weather::GetInstance().GetCity().c_str(),
+                     w.city.c_str(),
                      w.temp, Weather::CodeToRu(w.code), w.temp_min, w.temp_max, w.humidity);
             lv_label_set_text(ui->lbl_weather_, s);
         } else {

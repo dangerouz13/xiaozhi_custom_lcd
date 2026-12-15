@@ -141,6 +141,8 @@ private:
     lv_obj_t* lbl_big_clock_ = nullptr;
     lv_obj_t* lbl_scene_desc_ = nullptr;
     int scene_kind_ = -1;
+    // Город, подписанный сейчас над сценой (строка ставится только при смене)
+    std::string scene_city_;
     lv_obj_t* lbl_music_title_ = nullptr;
     lv_obj_t* lbl_music_time_ = nullptr;
     lv_obj_t* slider_music_pos_ = nullptr;

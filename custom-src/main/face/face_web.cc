@@ -130,8 +130,12 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
   <div class="card"><h2>Экран и погода</h2>
     <div class="row"><label class="swl" style="min-width:280px">Город
       <input type="text" id="wCity" placeholder="Краснодар">
-      <button class="go" id="wSet">Сохранить</button></label></div>
+      <button class="go" id="wAdd">Добавить</button>
+      <button class="opt" id="wOnly" title="Заменить список городов этим одним">Только этот</button></label></div>
+    <div class="row" style="color:var(--mut);font-size:13px">Города на экране (показываются по очереди):</div>
+    <div id="wCities"></div>
     <div id="wInfo" style="font-size:13px;color:var(--mut);margin:4px 0"></div>
+    <div id="wMsg" style="font-size:13px;color:var(--mut);margin:2px 0"></div>
     <div class="row" style="color:var(--mut);font-size:13px">Фон страниц (заставка):</div>
     <div id="bgBtns" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"></div>
     <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Что показывать на первом экране:</div>
@@ -347,6 +351,27 @@ function applyScreenCfg(r){
   }
   (r.skills||[]).forEach((v,i)=>{const b=sb.children[i];if(b)b.classList.toggle('on',!!v)});
 }
+function wMsg(rr){
+  const el=document.getElementById('wMsg'); if(!el) return;
+  el.textContent=!rr?'':(rr.error?('Ошибка: '+rr.error):
+    (rr.ok?'Сохранено, данные подтянутся через несколько секунд':''));
+}
+function renderCities(r){
+  const box=document.getElementById('wCities'); if(!box) return;
+  box.innerHTML='';
+  const list=(r.cities&&r.cities.length)?r.cities:(r.city?[r.city]:[]);
+  const ok=r.cities_ok||[];
+  list.forEach((n,i)=>{
+    const row=document.createElement('div'); row.className='row'; row.style.margin='4px 0';
+    const b=document.createElement('button'); b.className='opt'; b.style.flex='1';
+    b.textContent=(i===r.city_index?'\u25B6 ':'')+n+(ok[i]?'':' (нет данных)');
+    b.onclick=()=>postJson('/api/ui/city/current',{index:i}).then(buildScreen);
+    if(i===r.city_index)b.classList.add('on');
+    const d=document.createElement('button'); d.className='opt'; d.textContent='\u2715'; d.style.width='46px';
+    d.onclick=()=>postJson('/api/ui/city/del',{index:i}).then(rr=>{wMsg(rr);buildScreen();});
+    row.appendChild(b); row.appendChild(d); box.appendChild(row);
+  });
+}
 function buildScreen(){
   j('/api/ui/status').then(r=>{
     applyScreenCfg(r);
@@ -363,10 +388,12 @@ function buildScreen(){
       document.getElementById('faceWeather').classList.toggle('on',!!r.eyes.suppressed);
     }
     const wx=r.weather||{};
+    const shown=(r.cities&&r.cities.length&&r.cities[r.city_index])?r.cities[r.city_index]:(r.city||'');
     document.getElementById('wInfo').textContent =
-      wx.valid ? (r.city+': '+(wx.temp>0?'+':'')+Math.round(wx.temp)+'\u00B0, '+wx.desc+
+      wx.valid ? (shown+': '+(wx.temp>0?'+':'')+Math.round(wx.temp)+'\u00B0, '+wx.desc+
         ' (мин '+Math.round(wx.tmin)+'\u00B0 / макс '+Math.round(wx.tmax)+'\u00B0)')
-               : 'Погода ещё не загружена';
+               : (shown?('Погода по «'+shown+'» ещё не загружена'):'Погода ещё не загружена');
+    renderCities(r);
     const bgs=document.getElementById('bgBtns');
     if(bgs.children.length===0){
       const names=['Синий','Космос','Фиолет','Изумруд','Закат','Графит','Океан','Рассвет'];
@@ -392,12 +419,19 @@ function buildScreen(){
     }
   });
 }
-document.getElementById('wSet').onclick=()=>{
+document.getElementById('wAdd').onclick=()=>{
   const c=document.getElementById('wCity').value.trim();
   if(!c){return;}
-  j('/api/ui/city',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({city:c})})
-    .then(r=>{document.getElementById('wInfo').textContent=r.ok?'Город сохранён, обновляю погоду...':'Ошибка: '+(r.error||''); buildScreen();});
+  postJson('/api/ui/city/add',{city:c}).then(r=>{
+    if(r&&r.ok)document.getElementById('wCity').value='';
+    wMsg(r); buildScreen();});
+};
+document.getElementById('wOnly').onclick=()=>{
+  const c=document.getElementById('wCity').value.trim();
+  if(!c){return;}
+  postJson('/api/ui/city',{city:c}).then(r=>{
+    if(r&&r.ok)document.getElementById('wCity').value='';
+    wMsg(r); buildScreen();});
 };
 document.getElementById('eyeCenter').onclick=()=>{
   j('/api/ui/eyes',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -428,9 +462,53 @@ document.getElementById('eqReset').onclick=()=>{
 load();buildLists();buildRadio();buildScreen();
 </script></body></html>)HTML";
 
-// default "" — иначе JsonOk() давало битый JSON вида {"ok":true,{}}
+// Запятая добавляется только если есть дополнительные поля. Раньше она
+// ставилась всегда, и без полей получалось {"ok":true,} — JS JSON.parse падал
+// с «Expected double-quoted property name in JSON at position 11», а кнопки
+// веба показывали «Ошибка: SyntaxError...».
 std::string JsonOk(const char* extra = "") {
-    return std::string("{\"ok\":true,") + (extra[0] ? extra : "") + "}";
+    std::string s = "{\"ok\":true";
+    if (extra != nullptr && extra[0] != '\0') {
+        s += ',';
+        s += extra;
+    }
+    s += '}';
+    return s;
+}
+
+// JSON-строка в кавычках: название города или трека с кавычкой либо обратным
+// слэзом ломало разбор всего ответа на стороне браузера
+std::string JsonStr(const std::string& v) {
+    std::string out;
+    out.reserve(v.size() + 8);
+    out += '"';
+    for (unsigned char c : v) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char)c;
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20) {
+            char b[8];
+            snprintf(b, sizeof(b), "\\u%04X", c);
+            out += b;
+        } else {
+            out += (char)c;
+        }
+    }
+    out += '"';
+    return out;
+}
+
+std::string JsonErr(const std::string& msg) {
+    std::string s = "{\"ok\":false,\"error\":";
+    s += JsonStr(msg);
+    s += '}';
+    return s;
 }
 
 esp_err_t SendJson(httpd_req_t* req, const std::string& body) {
@@ -689,8 +767,7 @@ esp_err_t ApiRadioAdd(httpd_req_t* req) {
         err = radio().AddStation(name->valuestring, url->valuestring);
     }
     cJSON_Delete(root);
-    std::string body = err.empty() ? JsonOk()
-        : (std::string("{\"ok\":false,\"error\":\"") + err + "\"}");
+    std::string body = err.empty() ? JsonOk() : JsonErr(err);
     return SendJson(req, body);
 }
 
@@ -773,8 +850,7 @@ esp_err_t ApiTracksAdd(httpd_req_t* req) {
         }
     }
     cJSON_Delete(root);
-    std::string body = err.empty() ? JsonOk()
-        : (std::string("{\"ok\":false,\"error\":\"") + err + "\"}");
+    std::string body = err.empty() ? JsonOk() : JsonErr(err);
     return SendJson(req, body);
 }
 
@@ -884,27 +960,48 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         skills += (i ? "," : "");
         skills += ui.IsSkillOn(i) ? "1" : "0";
     }
+    // Города: имена и признаки «есть данные» — имена экранируем, кавычка в
+    // названии города ломала разбор ответа браузером
+    std::string cities("[");
+    std::string cities_ok("[");
+    auto names = w.GetCities();
+    auto valid = w.GetCitiesValid();
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (i) { cities += ','; cities_ok += ','; }
+        cities += JsonStr(names[i]);
+        cities_ok += (i < valid.size() && valid[i]) ? "true" : "false";
+    }
+    cities += ']';
+    cities_ok += ']';
+    // индекс показанного города ищем по имени снимка, а не отдельным вызовом:
+    // ротация не успеет разойтись с данными в ответе
+    int cur_index = 0;
+    for (size_t i = 0; i < names.size(); ++i) {
+        if (names[i] == wd.city) { cur_index = (int)i; break; }
+    }
+    std::string city_js = JsonStr(wd.city);       // город показываемых данных
+    std::string title_js = JsonStr(m.CurrentTitle());
     // httpd-таск имеет маленький стек, а -Werror=frame-larger-than=1536 режет
     // кадровые буферы. Собираем JSON в heap (std::string), чтобы кадр функции
-    // оставался маленьким; формат и набор полей не меняем.
-    std::string out(1280, '\0');
+    // оставался маленьким.
+    std::string out(2048, '\0');
     int n = snprintf(&out[0], out.size(),
-        "{\"city\":\"%s\",\"bg\":%d,"
+        "{\"city\":%s,\"cities\":%s,\"cities_ok\":%s,\"city_index\":%d,\"bg\":%d,"
         "\"eyes\":{\"x\":%d,\"y\":%d,\"suppressed\":%s},"
         "\"touch\":{\"dx\":%d,\"dy\":%d,\"flipx\":%s,\"flipy\":%s},"
         "\"weather\":{\"valid\":%s,\"temp\":%.1f,\"code\":%d,\"hum\":%d,\"wind\":%.0f,"
         "\"tmin\":%.1f,\"tmax\":%.1f,\"desc\":\"%s\"},"
-        "\"music\":{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"index\":%d,\"title\":\"%s\",\"eq\":[%d,%d,%d]},"
+        "\"music\":{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"index\":%d,\"title\":%s,\"eq\":[%d,%d,%d]},"
         "\"radio\":{\"playing\":%s,\"current\":%d},"
         "\"volume\":%d,\"brightness\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s]}",
-        w.GetCity().c_str(), ui.GetBackground(), ex, ey,
+        city_js.c_str(), cities.c_str(), cities_ok.c_str(), cur_index, ui.GetBackground(), ex, ey,
         FaceEngine::GetInstance().IsSuppressed() ? "true" : "false",
         tdx, tdy, tfx ? "true" : "false", tfy ? "true" : "false",
         wd.valid ? "true" : "false", wd.temp, wd.code, wd.humidity, wd.wind,
         wd.temp_min, wd.temp_max, wd.valid ? Weather::CodeToRu(wd.code) : "",
         m.IsMounted() ? "true" : "false", m.FileCount(),
         m.IsPlaying() ? "true" : "false", m.CurrentIndex(),
-        m.CurrentTitle().c_str(), m.Eq(0), m.Eq(1), m.Eq(2),
+        title_js.c_str(), m.Eq(0), m.Eq(1), m.Eq(2),
         r.IsPlaying() ? "true" : "false", r.CurrentIndex(),
         SysVolumeGet(), FaceWebBrightnessGet(), ui.IsWallOn() ? "true" : "false",
         ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str());
@@ -913,21 +1010,70 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
     return SendJson(req, out);
 }
 
+// Читаем строку из тела запроса без риска разыменовать отсутствующее поле
+std::string BodyStr(const cJSON* root, const char* key) {
+    const cJSON* item = cJSON_GetObjectItem(root, key);
+    if (!cJSON_IsString(item) || item->valuestring == nullptr) return std::string();
+    return item->valuestring;
+}
+
+int BodyInt(const cJSON* root, const char* key, int fallback) {
+    const cJSON* item = cJSON_GetObjectItem(root, key);
+    return cJSON_IsNumber(item) ? (int)item->valuedouble : fallback;
+}
+
+// {"city":"..."} — оставить только этот город (старое поведение «Сохранить»)
 esp_err_t ApiUiCity(httpd_req_t* req) {
     char buf[256];
     cJSON* root = nullptr;
-    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
-    const char* city = cJSON_GetObjectItem(root, "city")->valuestring;
-    // ВАЖНО: не делаем HTTP-запросы из таска httpd — стек маленький, плата
-    // уходила в reboot. SetCity только сохраняет город, погодная задача
-    // сама обновит данные и запишет их в NVS.
-    std::string err = Weather::GetInstance().SetCity(city ? city : "");
-    cJSON_Delete(root);
-    if (!err.empty()) {
-        char out[192];
-        snprintf(out, sizeof(out), "{\"ok\":false,\"error\":\"%s\"}", err.c_str());
-        return SendJson(req, out);
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("тело запроса пустое или не JSON"));
     }
+    std::string city = BodyStr(root, "city");
+    cJSON_Delete(root);
+    // ВАЖНО: не делаем HTTP-запросы из таска httpd — стек маленький, плата
+    // уходила в reboot. Города здесь только правятся: погодная задача сама
+    // геокодирует новый город, запросит его данные и запишет их в NVS.
+    std::string err = Weather::GetInstance().SetCity(city);
+    return SendJson(req, err.empty() ? JsonOk() : JsonErr(err));
+}
+
+// {"city":"..."} — добавить город в список (не больше шести)
+esp_err_t ApiUiCityAdd(httpd_req_t* req) {
+    char buf[256];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("тело запроса пустое или не JSON"));
+    }
+    std::string city = BodyStr(root, "city");
+    cJSON_Delete(root);
+    std::string err = Weather::GetInstance().AddCity(city);
+    return SendJson(req, err.empty() ? JsonOk() : JsonErr(err));
+}
+
+// {"index":N} — удалить город из списка
+esp_err_t ApiUiCityDel(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("тело запроса пустое или не JSON"));
+    }
+    int index = BodyInt(root, "index", -1);
+    cJSON_Delete(root);
+    std::string err = Weather::GetInstance().DeleteCity(index);
+    return SendJson(req, err.empty() ? JsonOk() : JsonErr(err));
+}
+
+// {"index":N} — показать данные этого города прямо сейчас
+esp_err_t ApiUiCityCurrent(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("тело запроса пустое или не JSON"));
+    }
+    int index = BodyInt(root, "index", -1);
+    cJSON_Delete(root);
+    Weather::GetInstance().SetCurrent(index);
     return SendJson(req, JsonOk());
 }
 
@@ -1117,6 +1263,9 @@ httpd_uri_t gUris[] = {
     {"/api/radio/del", HTTP_POST, ApiRadioDel, nullptr},
     {"/api/ui/status", HTTP_GET, ApiUiStatus, nullptr},
     {"/api/ui/city", HTTP_POST, ApiUiCity, nullptr},
+    {"/api/ui/city/add", HTTP_POST, ApiUiCityAdd, nullptr},
+    {"/api/ui/city/del", HTTP_POST, ApiUiCityDel, nullptr},
+    {"/api/ui/city/current", HTTP_POST, ApiUiCityCurrent, nullptr},
     {"/api/ui/bg", HTTP_POST, ApiUiBg, nullptr},
     {"/api/ui/eyes", HTTP_POST, ApiUiEyes, nullptr},
     {"/api/music", HTTP_GET, ApiMusicStatus, nullptr},
@@ -1210,7 +1359,7 @@ void FaceWeb::StartTask(void* /*arg*/) {
         bool connected = WifiManager::GetInstance().IsConnected();
         if (connected && !self.running_) {
             httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-            cfg.max_uri_handlers = 48;  // 40 маршрутов + запас
+            cfg.max_uri_handlers = (int)(sizeof(gUris) / sizeof(gUris[0])) + 10;
             httpd_handle_t server = nullptr;
             if (httpd_start(&server, &cfg) == ESP_OK) {
                 for (auto& uri : gUris) httpd_register_uri_handler(server, &uri);

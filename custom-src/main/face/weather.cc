@@ -1,11 +1,15 @@
 // weather.cc — погода с Open-Meteo (бесплатный открытый API без ключа).
-// Геокодирование города -> координаты, затем запрос текущей погоды и
-// температурного диапазона на день. Всё хранится в NVS (namespace "weather").
+// Города (до шести) живут списком: геокодирование город -> координаты и запрос
+// текущей погоды делаются ОТДЕЛЬНО для каждого города, поэтому данные разных
+// городов не подменяют друг друга. Список и координаты кэшируются в NVS
+// (namespace "weather"), экран показывает города по очереди (ротация).
 
 #include "weather.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cJSON.h>
 #include <esp_log.h>
 #include <esp_timer.h>
@@ -18,6 +22,10 @@
 #define TAG "Weather"
 
 namespace {
+
+constexpr uint32_t kRotateMs = 15 * 1000;         // смена города на экране
+constexpr uint32_t kRefreshMs = 30 * 60 * 1000;   // пересчёт погоды каждого города
+constexpr size_t kMaxKeyIdx = 8;                  // ширина ключей name0..name7
 
 std::string UrlEncode(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
@@ -89,15 +97,42 @@ void Weather::Start() {
     started_ = true;
     {
         Settings s("weather", true);
-        city_ = s.GetString("city", "Краснодар");
-        std::string lat = s.GetString("lat", "");
-        std::string lon = s.GetString("lon", "");
-        if (!lat.empty() && !lon.empty()) {
-            lat_ = strtod(lat.c_str(), nullptr);
-            lon_ = strtod(lon.c_str(), nullptr);
-            coords_ok_ = (lat_ != 0 || lon_ != 0);
+        int count = s.GetInt("count", 0);
+        if (count > kMaxCities) count = kMaxCities;
+        for (int i = 0; i < count && (size_t)i < kMaxKeyIdx; ++i) {
+            char key[12];
+            snprintf(key, sizeof(key), "name%d", i);
+            std::string name = s.GetString(key, "");
+            if (name.empty()) continue;
+            City c;
+            c.name = name;
+            snprintf(key, sizeof(key), "lat%d", i);
+            std::string lat = s.GetString(key, "");
+            snprintf(key, sizeof(key), "lon%d", i);
+            std::string lon = s.GetString(key, "");
+            if (!lat.empty() && !lon.empty()) {
+                c.lat = strtod(lat.c_str(), nullptr);
+                c.lon = strtod(lon.c_str(), nullptr);
+                c.coords_ok = (c.lat != 0 || c.lon != 0);
+            }
+            cities_.push_back(c);
+        }
+        if (cities_.empty()) {
+            // старый формат: один город в ключах city/lat/lon
+            City c;
+            c.name = s.GetString("city", "Краснодар");
+            std::string lat = s.GetString("lat", "");
+            std::string lon = s.GetString("lon", "");
+            if (!lat.empty() && !lon.empty()) {
+                c.lat = strtod(lat.c_str(), nullptr);
+                c.lon = strtod(lon.c_str(), nullptr);
+                c.coords_ok = (c.lat != 0 || c.lon != 0);
+            }
+            cities_.push_back(c);
         }
     }
+    current_ = 0;
+    rotate_at_ms_ = (uint32_t)(esp_timer_get_time() / 1000) + kRotateMs;
     if (xTaskCreate(TaskEntry, "weather", 8192, this, 1, nullptr) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create weather task");
         started_ = false;
@@ -110,65 +145,205 @@ void Weather::TaskEntry(void* arg) {
     vTaskDelete(nullptr);
 }
 
+bool Weather::Stale(const City& c, uint32_t now_ms) const {
+    if (!c.coords_ok || !c.info.valid) return true;
+    return (uint32_t)(now_ms - c.info.updated_ms) >= kRefreshMs;
+}
+
 void Weather::TaskLoop() {
     while (true) {
-        bool force = false;
+        // Снимок списка, чтобы не держать мьютекс на время HTTPS-запросов:
+        // сам запрос из таска httpd переполнял стек и плата перезагружалась.
+        std::vector<City> snap;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            force = force_refresh_;
+            snap = cities_;
         }
-        bool need = force || !coords_ok_;
-        if (WifiManager::GetInstance().IsConnected() && (need || !info_.valid)) {
-            if (!Geocode()) {
-                force_refresh_ = false;
-                vTaskDelay(pdMS_TO_TICKS(10 * 1000));
-                continue;
+        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+        bool need = false;
+        for (const City& c : snap) {
+            if (Stale(c, now)) { need = true; break; }
+        }
+        bool updated = false;
+        if (need && WifiManager::GetInstance().IsConnected()) {
+            for (City& c : snap) {
+                if (!Stale(c, now)) continue;
+                double lat = c.lat, lon = c.lon;
+                if (!c.coords_ok && !Geocode(c.name, lat, lon)) continue;
+                WeatherInfo info;
+                if (!Fetch(lat, lon, info)) continue;
+                info.city = c.name;
+                {
+                    // применяем по имени: за время запроса список мог измениться
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    for (City& cur : cities_) {
+                        if (cur.name != c.name) continue;
+                        cur.lat = lat; cur.lon = lon; cur.coords_ok = true;
+                        cur.info = info;
+                        break;
+                    }
+                }
+                c.lat = lat; c.lon = lon; c.coords_ok = true; c.info = info;
+                updated = true;
+                vTaskDelay(pdMS_TO_TICKS(500));   // пауза между запросами
             }
-            if (Fetch()) {
-                // сохраняем город и координаты только после успешного обновления
+            if (updated) {
+                // координаты сохраняем только после успешного обновления
                 std::lock_guard<std::mutex> lock(mutex_);
-                Settings s("weather", true);
-                s.SetString("city", city_);
-                char buf[24];
-                snprintf(buf, sizeof(buf), "%.6f", lat_); s.SetString("lat", buf);
-                snprintf(buf, sizeof(buf), "%.6f", lon_); s.SetString("lon", buf);
-                force_refresh_ = false;
+                SaveCitiesLocked();
             }
-            vTaskDelay(pdMS_TO_TICKS(30 * 60 * 1000));  // раз в 30 минут
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(force ? 500 : 10 * 1000));
         }
+        uint32_t sleep_ms = 20 * 1000;
+        if (need && !updated) {
+            // нет сети или город не геокодируется — редкие повторы
+            sleep_ms = WifiManager::GetInstance().IsConnected() ? 5 * 60 * 1000 : 60 * 1000;
+        }
+        vTaskDelay(pdMS_TO_TICKS(sleep_ms));
+    }
+}
+
+void Weather::MaybeRotateLocked() {
+    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    int n = (int)cities_.size();
+    if (n <= 1) {
+        current_ = 0;
+        rotate_at_ms_ = now + kRotateMs;
+        return;
+    }
+    if (current_ < 0 || current_ >= n) current_ = 0;
+    if ((int32_t)(now - rotate_at_ms_) >= 0) {
+        current_ = (current_ + 1) % n;
+        rotate_at_ms_ = now + kRotateMs;
     }
 }
 
 std::string Weather::GetCity() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return city_;
+    MaybeRotateLocked();
+    return cities_.empty() ? std::string() : cities_[current_].name;
+}
+
+std::vector<std::string> Weather::GetCities() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    out.reserve(cities_.size());
+    for (const City& c : cities_) out.push_back(c.name);
+    return out;
+}
+
+std::vector<bool> Weather::GetCitiesValid() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<bool> out;
+    out.reserve(cities_.size());
+    for (const City& c : cities_) out.push_back(c.info.valid);
+    return out;
+}
+
+int Weather::GetCurrent() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    MaybeRotateLocked();
+    return current_;
+}
+
+void Weather::SetCurrent(int index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int n = (int)cities_.size();
+    if (n == 0) return;
+    if (index < 0 || index >= n) return;
+    current_ = index;
+    // ротация продолжится от этого города через шаг
+    rotate_at_ms_ = (uint32_t)(esp_timer_get_time() / 1000) + kRotateMs;
+}
+
+bool Weather::CheckName(const std::string& raw, std::string& res) {
+    size_t b = raw.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) { res.clear(); return false; }
+    size_t e = raw.find_last_not_of(" \t\r\n");
+    res = raw.substr(b, e - b + 1);
+    return !res.empty() && res.size() <= 64;
 }
 
 std::string Weather::SetCity(const std::string& name) {
-    std::string n = name;
-    while (!n.empty() && (n.front() == ' ' || n.front() == '\t')) n.erase(n.begin());
-    while (!n.empty() && (n.back() == ' ' || n.back() == '\t')) n.pop_back();
-    if (n.empty() || n.size() > 64) return "пустое название";
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        city_ = n;
-        coords_ok_ = false;
-        force_refresh_ = true;
+    std::string n;
+    if (!CheckName(name, n)) return "название пустое или слишком длинное";
+    std::lock_guard<std::mutex> lock(mutex_);
+    City keep;                       // если город уже в списке — бережём его координаты
+    bool found = false;
+    for (const City& c : cities_) {
+        if (c.name != n) continue;
+        keep = c;
+        found = true;
+        break;
     }
-    // Сам запрос делает фоновая задача: из таска httpd HTTPS-клиент
-    // переполнял стек и плата перезагружалась. Обновление придёт через
-    // несколько секунд и сохранится в NVS.
+    if (!found) {
+        keep = City();
+        keep.name = n;
+    }
+    cities_.clear();
+    cities_.push_back(keep);
+    current_ = 0;
+    rotate_at_ms_ = (uint32_t)(esp_timer_get_time() / 1000) + kRotateMs;
+    SaveCitiesLocked();
     return "";
 }
 
-bool Weather::Geocode() {
-    std::string name;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        name = city_;
+std::string Weather::AddCity(const std::string& name) {
+    std::string n;
+    if (!CheckName(name, n)) return "название пустое или слишком длинное";
+    std::lock_guard<std::mutex> lock(mutex_);
+    if ((int)cities_.size() >= kMaxCities) return "не больше шести городов";
+    for (const City& c : cities_) {
+        if (c.name == n) return "такой город уже есть";
     }
+    City c;
+    c.name = n;
+    cities_.push_back(c);            // координаты и данные добьёт фоновая задача
+    SaveCitiesLocked();
+    return "";
+}
+
+std::string Weather::DeleteCity(int index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int n = (int)cities_.size();
+    if (n <= 1) return "должен остаться хотя бы один город";
+    if (index < 0 || index >= n) return "нет такого города";
+    cities_.erase(cities_.begin() + index);
+    if (current_ >= (int)cities_.size()) current_ = 0;
+    rotate_at_ms_ = (uint32_t)(esp_timer_get_time() / 1000) + kRotateMs;
+    SaveCitiesLocked();
+    return "";
+}
+
+void Weather::SaveCitiesLocked() {
+    Settings s("weather", true);
+    char key[12];
+    char num[24];
+    s.SetInt("count", (int32_t)cities_.size());
+    for (size_t i = 0; i < cities_.size() && i < kMaxKeyIdx; ++i) {
+        snprintf(key, sizeof(key), "name%d", (int)i);
+        s.SetString(key, cities_[i].name);
+        snprintf(key, sizeof(key), "lat%d", (int)i);
+        if (cities_[i].coords_ok) {
+            snprintf(num, sizeof(num), "%.6f", cities_[i].lat);
+            s.SetString(key, num);
+        } else {
+            s.SetString(key, "");
+        }
+        snprintf(key, sizeof(key), "lon%d", (int)i);
+        if (cities_[i].coords_ok) {
+            snprintf(num, sizeof(num), "%.6f", cities_[i].lon);
+            s.SetString(key, num);
+        } else {
+            s.SetString(key, "");
+        }
+    }
+    // старый одиночный формат больше не нужен
+    s.EraseKey("city");
+    s.EraseKey("lat");
+    s.EraseKey("lon");
+}
+
+bool Weather::Geocode(const std::string& name, double& lat, double& lon) {
     std::string body;
     std::string url = "https://geocoding-api.open-meteo.com/v1/search?name=" +
                       UrlEncode(name) + "&count=1&language=ru&format=json";
@@ -180,28 +355,19 @@ bool Weather::Geocode() {
     if (!root) return false;
     const cJSON* res = cJSON_GetObjectItem(root, "results");
     const cJSON* first = cJSON_IsArray(res) ? cJSON_GetArrayItem(res, 0) : nullptr;
-    const cJSON* lat = cJSON_GetObjectItem(first, "latitude");
-    const cJSON* lon = cJSON_GetObjectItem(first, "longitude");
-    bool ok = false;
-    if (cJSON_IsNumber(lat) && cJSON_IsNumber(lon)) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        lat_ = lat->valuedouble;
-        lon_ = lon->valuedouble;
-        coords_ok_ = true;
-        ok = true;
+    const cJSON* lat_j = cJSON_GetObjectItem(first, "latitude");
+    const cJSON* lon_j = cJSON_GetObjectItem(first, "longitude");
+    bool ok = cJSON_IsNumber(lat_j) && cJSON_IsNumber(lon_j);
+    if (ok) {
+        lat = lat_j->valuedouble;
+        lon = lon_j->valuedouble;
     }
     cJSON_Delete(root);
     if (!ok) ESP_LOGW(TAG, "geocode: no results for '%s'", name.c_str());
     return ok;
 }
 
-bool Weather::Fetch() {
-    double lat, lon;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!coords_ok_) return false;
-        lat = lat_; lon = lon_;
-    }
+bool Weather::Fetch(double lat, double lon, WeatherInfo& out) {
     char url[256];
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f"
@@ -225,21 +391,20 @@ bool Weather::Fetch() {
     const cJSON* tmin = daily ? cJSON_GetObjectItem(daily, "temperature_2m_min") : nullptr;
     bool ok = cJSON_IsNumber(t) && cJSON_IsNumber(code);
     if (ok) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        info_.valid = true;
-        info_.temp = (float)t->valuedouble;
-        info_.code = (int)code->valuedouble;
-        info_.humidity = cJSON_IsNumber(hum) ? (int)hum->valuedouble : 0;
-        info_.wind = cJSON_IsNumber(wind) ? (float)wind->valuedouble : 0.0f;
+        out.valid = true;
+        out.temp = (float)t->valuedouble;
+        out.code = (int)code->valuedouble;
+        out.humidity = cJSON_IsNumber(hum) ? (int)hum->valuedouble : 0;
+        out.wind = cJSON_IsNumber(wind) ? (float)wind->valuedouble : 0.0f;
         if (cJSON_IsArray(tmax)) {
             const cJSON* v = cJSON_GetArrayItem(tmax, 0);
-            if (cJSON_IsNumber(v)) info_.temp_max = (float)v->valuedouble;
+            if (cJSON_IsNumber(v)) out.temp_max = (float)v->valuedouble;
         }
         if (cJSON_IsArray(tmin)) {
             const cJSON* v = cJSON_GetArrayItem(tmin, 0);
-            if (cJSON_IsNumber(v)) info_.temp_min = (float)v->valuedouble;
+            if (cJSON_IsNumber(v)) out.temp_min = (float)v->valuedouble;
         }
-        info_.updated_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        out.updated_ms = (uint32_t)(esp_timer_get_time() / 1000);
     }
     cJSON_Delete(root);
     return ok;
@@ -247,5 +412,7 @@ bool Weather::Fetch() {
 
 WeatherInfo Weather::Get() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return info_;
+    MaybeRotateLocked();
+    if (cities_.empty()) return WeatherInfo();
+    return cities_[current_].info;   // снимок вместе с городом — данные не «переезжают»
 }
