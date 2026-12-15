@@ -284,6 +284,18 @@ private:
         if (vol > 100) vol = 100;
         if (auto* codec = GetAudioCodec()) codec->SetOutputVolume(vol);
         ESP_LOGI(TAG, "system output volume restored: %d", vol);
+        // Яркость экрана из NVS («ui»/«bright», дефолт 100 — как прежний
+        // фиксированный SetBrightness(100)); первый вызов GetBacklight()
+        // поднимает LEDC-ШИМ. Аппаратный минимум: выход не инвертирован,
+        // duty 0 = чёрный экран, поэтому 0 трактуем как 5 (минимум видимый).
+        // ВАЖНО: только this->GetBacklight(). Конструктор платы выполняется
+        // внутри create_board() в function-local static гарде Board::GetInstance
+        // (upstream board.h); вложенный GetInstance здесь = самодедлок гарда.
+        int bright = (int)s.GetInt("bright", 100);
+        if (bright < 0) bright = 0;
+        if (bright > 100) bright = 100;
+        if (auto* bl = GetBacklight()) bl->SetBrightness((uint8_t)(bright < 5 ? 5 : bright));
+        ESP_LOGI(TAG, "system brightness restored: %d", bright);
     }
 
     static void OnBoardTouchSafe(uint16_t x, uint16_t y, bool pressed) {
@@ -303,9 +315,6 @@ public:
         InitializeButtons();
         InitializeTools();
         InitializeFaceStack();
-        // Яркость из NVS («ui»/«bright», дефолт 100 — как прежний фиксированный
-        // SetBrightness(100)); первый вызов GetBacklight() поднимает LEDC-ШИМ.
-        FaceWebBrightnessRestore();
     }
 
     virtual Led *GetLed() override {

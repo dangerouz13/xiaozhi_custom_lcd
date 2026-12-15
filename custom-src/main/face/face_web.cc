@@ -1144,7 +1144,7 @@ httpd_uri_t gUris[] = {
 
 } // namespace
 
-// ---------------- яркость экрана (экспорт для платы) ----------------
+// ---------------- яркость экрана (/api/brightness) ----------------
 // Подсветка ILI9341 — ШИМ: PwmBacklight(DISPLAY_BACKLIGHT_PIN=GPIO45,
 // инверсия false, 25 кГц, LEDC timer0/ch0, 10 бит) из boards/common/backlight.cc.
 // Здесь только NVS «ui»/«bright» (0..100) + вызов Backlight::SetBrightness.
@@ -1169,12 +1169,6 @@ int FaceWebBrightnessApply(int value) {
         bl->SetBrightness((uint8_t)BrightnessHardwareLevel(value));
     }
     return value;
-}
-
-void FaceWebBrightnessRestore() {
-    if (auto* bl = Board::GetInstance().GetBacklight()) {
-        bl->SetBrightness((uint8_t)BrightnessHardwareLevel(FaceWebBrightnessGet()));
-    }
 }
 
 FaceWeb& FaceWeb::GetInstance() {

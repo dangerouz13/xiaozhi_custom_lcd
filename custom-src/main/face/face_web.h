@@ -27,10 +27,9 @@ private:
 };
 
 // Яркость подсветки экрана (веб-эндпоинт /api/brightness). Источник истины —
-// NVS «ui» ключ «bright» (0..100). Экспортировано для платы: код платы
-// вызывает FaceWebBrightnessRestore() сразу после инициализации LEDC-ШИМ.
+// NVS «ui» ключ «bright» (0..100). Восстановление на старте делает сама плата
+// (board .cc, this->GetBacklight()): звать Board::GetInstance() из конструктора
+// платы нельзя — он идёт внутри create_board() в статик-гарде GetInstance.
 int FaceWebBrightnessGet();
 // Clamp 0..100, запись в NVS и применение к ШИМ; возвращает сохранённое значение.
 int FaceWebBrightnessApply(int value);
-// Только применить сохранённое значение к ШИМ (NVS не трогаем) — для старта платы.
-void FaceWebBrightnessRestore();

@@ -6,13 +6,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KEY_LINES = {
     "main/audio/engines/afe_audio_engine.cc": ["agc_mode = AFE_AGC_MODE_WEBRTC"],
     "main/audio/codecs/es8311_audio_codec.cc": ["0xD7", "0xCB"],
-    "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc": ["FaceLcdDisplay", "IpCamera", "InitializeFaceStack", "SetOutputVolume", "FaceWebBrightnessRestore"],
+    "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc": ["FaceLcdDisplay", "IpCamera", "InitializeFaceStack", "SetOutputVolume", "system brightness restored"],
     "main/CMakeLists.txt": ["face/face_engine.cc", '"face" "boards/common"', "esp_http_server", "face/skill_launcher.cc"],
     "main/face/face_engine.h": ["class FaceEngine", "class FaceLcdDisplay"],
     "main/face/face_engine.cc": ["esp_lvgl_port.h", "SetChatMessage", "Включаю"],
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
     "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn", "RefreshNowPlaying", "LcdUiPushNowPlaying", "LcdUiGetNowPlaying"],
-    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost", "/api/brightness", "ApiBrightnessSet", "FaceWebBrightnessRestore"],
+    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost", "/api/brightness", "ApiBrightnessSet", "FaceWebBrightnessApply"],
     "main/face/skill_launcher.cc": ["WakeWordInvoke"],
 }
 ap = argparse.ArgumentParser()
