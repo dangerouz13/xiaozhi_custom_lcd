@@ -946,7 +946,14 @@ void LcdUI::ApplyBackground() {
         lv_obj_set_style_bg_color(tiles_[i], Col(c1), 0);
         lv_obj_set_style_bg_grad_color(tiles_[i], Col(c2), 0);
         lv_obj_set_style_bg_grad_dir(tiles_[i], LV_GRAD_DIR_VER, 0);
-        lv_obj_set_style_bg_opa(tiles_[i], LV_OPA_COVER, 0);
+        // Тайлы — дети пейджера, а пейджер создан НИЖЕ по z-порядку, чем
+        // нижняя плашка ассистента (bottom_bar_ из базового SetupUI): тайлы
+        // рисуются поверх неё. Плашка ниже зарезервированных 24 px (высота =
+        // строка шрифта + отступы), поэтому залезает в страницу на ~16 px.
+        // Под градиентом это не видно (тёмное по тёмному), а сплошной белый
+        // ровно отрезал верх плашки. При выключенной заставке белым красим
+        // только экран (он под плашкой), а сам тайл оставляем прозрачным.
+        lv_obj_set_style_bg_opa(tiles_[i], wall_on_ ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
     ApplyFgPalette();
 }
@@ -956,11 +963,14 @@ void LcdUI::ApplyBackground() {
 // прежним. Вызывается из ApplyBackground: и при старте, и при веб-переключении.
 void LcdUI::ApplyFgPalette() {
     FaceEngine::GetInstance().SetOnWhiteBackground(!wall_on_);
+    // Полупрозрачность карточек оставляем одинаковой в обоих режимах: нижний
+    // край карточек тоже попадает в полосу плашки ассистента, и сплошная
+    // заливка (OPA_COVER) резала бы её верх так же, как сплошной тайл.
     if (weather_card_ != nullptr) {
-        lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(weather_card_, LV_OPA_60, 0);
     }
     if (lbl_nowplaying_ != nullptr) {
-        lv_obj_set_style_bg_opa(lbl_nowplaying_, wall_on_ ? LV_OPA_60 : LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
     }
     UpdateDots();
 }
