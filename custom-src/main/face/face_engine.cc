@@ -905,8 +905,17 @@ void FaceEngine::SetSuppressed(bool on) {
         lvgl_port_lock(3000);
         if (canvas_) on ? lv_obj_add_flag(canvas_, LV_OBJ_FLAG_HIDDEN)
                         : lv_obj_remove_flag(canvas_, LV_OBJ_FLAG_HIDDEN);
-        if (bubble_) on ? lv_obj_add_flag(bubble_, LV_OBJ_FLAG_HIDDEN)
-                        : lv_obj_remove_flag(bubble_, LV_OBJ_FLAG_HIDDEN);
+        if (bubble_) {
+            if (on) {
+                lv_obj_add_flag(bubble_, LV_OBJ_FLAG_HIDDEN);
+            } else if (bubble_deadline_ != 0 && MsNow() < bubble_deadline_ &&
+                       lv_label_get_text(bubble_)[0] != '\0') {
+                // Показываем только живую подпись: снятие suppress с пустой
+                // репликой показывало тёмную капсулу 200px поверх глаз
+                lv_obj_remove_flag(bubble_, LV_OBJ_FLAG_HIDDEN);
+                UpdateBubblePos();
+            }
+        }
         lvgl_port_unlock();
     }
     ESP_LOGI(TAG, "face suppressed: %d", (int)on);

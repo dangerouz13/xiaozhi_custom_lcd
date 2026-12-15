@@ -79,6 +79,19 @@ lv_color_t Col(uint32_t v) { return lv_color_hex(v); }
 constexpr uint32_t kNoWallBg = 0xFFFFFF;
 constexpr uint32_t kNoWallFg = 0x10161F;
 
+// Сцены погоды на белом фоне: светлые цвета сцен затемняем ×0.55 по
+// luminance, тёмные (грозовое облако и т.п.) оставляем как есть.
+// g_scene_dark выставляет RebuildScene/BuildWeatherScene (только LVGL-поток).
+uint32_t AdaptOnWhite(uint32_t v) {
+    int r = (int)((v >> 16) & 0xFF), g = (int)((v >> 8) & 0xFF), b = (int)(v & 0xFF);
+    int lum = (r * 77 + g * 151 + b * 28) >> 8;
+    if (lum <= 140) return v;
+    return ((uint32_t)(r * 55 / 100) << 16) | ((uint32_t)(g * 55 / 100) << 8) |
+           (uint32_t)(b * 55 / 100);
+}
+bool g_scene_dark = true;
+uint32_t SC(uint32_t v) { return g_scene_dark ? v : AdaptOnWhite(v); }
+
 lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
     lv_obj_t* l = lv_label_create(parent);
     lv_obj_set_style_text_color(l, Col(color), 0);
@@ -485,7 +498,7 @@ static void SceneSetXCb(void* var, int32_t v) { lv_obj_set_x((lv_obj_t*)var, v);
 static void SceneSetYCb(void* var, int32_t v) { lv_obj_set_y((lv_obj_t*)var, v); }
 
 static void SceneBuildSun(lv_obj_t* area, int cx, int cy) {
-    lv_obj_t* halo = SceneCircle(area, cx - 34, cy - 34, 68, 0xFFD66B, 90);
+    lv_obj_t* halo = SceneCircle(area, cx - 34, cy - 34, 68, SC(0xFFD66B), 90);
     lv_anim_t a;
     lv_anim_init(&a);
     lv_anim_set_var(&a, halo);
@@ -495,12 +508,13 @@ static void SceneBuildSun(lv_obj_t* area, int cx, int cy) {
     lv_anim_set_playback_time(&a, 2200);
     lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
     lv_anim_start(&a);
-    SceneCircle(area, cx - 22, cy - 22, 44, 0xFFC84D, LV_OPA_COVER);
+    SceneCircle(area, cx - 22, cy - 22, 44, SC(0xFFC84D), LV_OPA_COVER);
 }
 
 static void SceneBuildMoon(lv_obj_t* area, int cx, int cy) {
-    SceneCircle(area, cx - 20, cy - 20, 40, 0xEAEFF7, LV_OPA_COVER);
-    SceneCircle(area, cx - 4, cy - 30, 34, 0x1B2436, LV_OPA_COVER);  // «тень» — серп
+    SceneCircle(area, cx - 20, cy - 20, 40, SC(0xEAEFF7), LV_OPA_COVER);
+    // «тень» — серп: на белом фоне вырезной круг должен совпадать с обоями
+    SceneCircle(area, cx - 4, cy - 30, 34, g_scene_dark ? 0x1B2436 : kNoWallBg, LV_OPA_COVER);
 }
 
 static void SceneBuildCloud(lv_obj_t* area, int cx, int cy, uint32_t color, int opa) {
@@ -539,14 +553,14 @@ static void SceneBuildFalling(lv_obj_t* area, bool snow) {
         int x = cx - 80 + i * 26 + (i % 3) * 7;
         lv_obj_t* d;
         if (snow) {
-            d = SceneCircle(area, x - 2, top, 5, 0xF2F7FF, LV_OPA_COVER);
+            d = SceneCircle(area, x - 2, top, 5, SC(0xF2F7FF), LV_OPA_COVER);
         } else {
             d = lv_obj_create(area);
             lv_obj_remove_style_all(d);
             lv_obj_set_size(d, 2, 12);
             lv_obj_set_pos(d, x, top);
             lv_obj_set_style_radius(d, 2, 0);
-            lv_obj_set_style_bg_color(d, Col(0x7FD3FF), 0);
+            lv_obj_set_style_bg_color(d, Col(SC(0x7FD3FF)), 0);
             lv_obj_remove_flag(d, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(d, LV_OBJ_FLAG_SCROLLABLE);
         }
@@ -577,7 +591,7 @@ static void SceneBuildStars(lv_obj_t* area) {
     static const int xs[7] = {34, 78, 128, 196, 236, 282, 308};
     static const int ys[7] = {12, 34, 8, 40, 16, 36, 10};
     for (int i = 0; i < 7; ++i) {
-        lv_obj_t* s = SceneCircle(area, xs[i], ys[i], 4, 0xFFFFFF, 200);
+        lv_obj_t* s = SceneCircle(area, xs[i], ys[i], 4, SC(0xFFFFFF), 200);
         lv_anim_t a;
         lv_anim_init(&a);
         lv_anim_set_var(&a, s);
@@ -596,7 +610,7 @@ static void SceneBuildBolt(lv_obj_t* area) {
     lv_obj_remove_style_all(b);
     lv_obj_set_size(b, 5, 34);
     lv_obj_set_pos(b, 176, 78);
-    lv_obj_set_style_bg_color(b, Col(0xFFD23F), 0);
+    lv_obj_set_style_bg_color(b, Col(SC(0xFFD23F)), 0);
     lv_obj_set_style_radius(b, 2, 0);
     lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
@@ -649,6 +663,7 @@ void LcdUI::RebuildScene(int kind) {
     kind = ClampI(kind, 0, kSceneKindsCount - 1);
     if (kind == scene_kind_) return;
     scene_kind_ = kind;
+    g_scene_dark = wall_on_;
 
     // очистить анимированный слой (часы и подпись — отдельные дети, их сохраняем)
     while (true) {
@@ -665,22 +680,32 @@ void LcdUI::RebuildScene(int kind) {
         if (!found) break;
     }
 
+    // На белых обоях фон сцены прозрачный, а светлые цвета сцен затемняются
+    // (SC). В режиме градиента (wall_on_) все значения — исходные.
     lv_obj_set_style_bg_color(scene_area_, Col(kSceneBg[kind][0]), 0);
     lv_obj_set_style_bg_grad_color(scene_area_, Col(kSceneBg[kind][1]), 0);
-    lv_obj_set_style_bg_opa(scene_area_, LV_OPA_COVER, 0);
-    if (lbl_scene_desc_) lv_label_set_text(lbl_scene_desc_, SceneDesc(kind));
+    lv_obj_set_style_bg_opa(scene_area_, wall_on_ ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    if (lbl_big_clock_) lv_obj_set_style_text_color(lbl_big_clock_, Col(FgText()), 0);
+    if (lbl_scene_desc_) {
+        lv_obj_set_style_text_color(lbl_scene_desc_, Col(wall_on_ ? 0xBFC9D9 : kNoWallFg), 0);
+        lv_label_set_text(lbl_scene_desc_, SceneDesc(kind));
+    }
 
     switch (kind) {
         case 0: SceneBuildSun(scene_area_, 160, 104); break;
-        case 1: SceneBuildStars(scene_area_); SceneBuildMoon(scene_area_, 160, 100); break;
-        case 2: SceneBuildCloud(scene_area_, 150, 86, 0xC7D2E2, 210); break;
-        case 3: SceneBuildCloud(scene_area_, 150, 74, 0x9FB0C6, 220);
+        case 1:
+            // на белом фоне белые звёзды невидимы, а серые «звёзды» — мусор
+            if (wall_on_) SceneBuildStars(scene_area_);
+            SceneBuildMoon(scene_area_, 160, 100);
+            break;
+        case 2: SceneBuildCloud(scene_area_, 150, 86, SC(0xC7D2E2), 210); break;
+        case 3: SceneBuildCloud(scene_area_, 150, 74, SC(0x9FB0C6), 220);
                 SceneBuildFalling(scene_area_, false); break;
-        case 4: SceneBuildCloud(scene_area_, 150, 74, 0xB9C4D4, 210);
+        case 4: SceneBuildCloud(scene_area_, 150, 74, SC(0xB9C4D4), 210);
                 SceneBuildFalling(scene_area_, true); break;
-        case 5: SceneBuildCloud(scene_area_, 150, 74, 0x6C7686, 230);
+        case 5: SceneBuildCloud(scene_area_, 150, 74, SC(0x6C7686), 230);
                 SceneBuildFalling(scene_area_, false); SceneBuildBolt(scene_area_); break;
-        case 6: SceneBuildCloud(scene_area_, 150, 74, 0x8A93A0, 140);
+        case 6: SceneBuildCloud(scene_area_, 150, 74, SC(0x8A93A0), 140);
                 SceneBuildFalling(scene_area_, false); break;
     }
 }
@@ -708,15 +733,17 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     weather_card_ = lv_obj_create(tile);
     lv_obj_remove_style_all(weather_card_);
     lv_obj_set_size(weather_card_, kW - 24, 66);
-    lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, -3);
+    // на белых обоях карточка прозрачная и поднята над плашкой ассистента
+    // (детали — в ApplyFgPalette); на градиенте — исходные -3 / OPA_60
+    lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
     lv_obj_set_style_bg_color(weather_card_, Col(0x0A0E14), 0);
-    lv_obj_set_style_bg_opa(weather_card_, LV_OPA_60, 0);
+    lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_TRANSP, 0);
     lv_obj_set_style_radius(weather_card_, 10, 0);
     lv_obj_add_event_cb(weather_card_, [](lv_event_t*) { LcdUiTouchMark(); },
                         LV_EVENT_CLICKED, nullptr);
 
     lbl_weather_ = lv_label_create(weather_card_);
-    lv_obj_set_style_text_color(lbl_weather_, Col(0xFFFFFF), 0);
+    lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
     lv_obj_set_style_text_align(lbl_weather_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lbl_weather_, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(lbl_weather_, kW - 40);
@@ -963,14 +990,27 @@ void LcdUI::ApplyBackground() {
 // прежним. Вызывается из ApplyBackground: и при старте, и при веб-переключении.
 void LcdUI::ApplyFgPalette() {
     FaceEngine::GetInstance().SetOnWhiteBackground(!wall_on_);
-    // Полупрозрачность карточек оставляем одинаковой в обоих режимах: нижний
-    // край карточек тоже попадает в полосу плашки ассистента, и сплошная
-    // заливка (OPA_COVER) резала бы её верх так же, как сплошной тайл.
+    // На белом фоне тёмная подложка карточки не нужна (белый фон сам контрастен
+    // тёмному тексту), поэтому карточка погоды становится прозрачной и
+    // поднимается над плашкой ассистента: плашка (bottom_bar_, ~41 px =
+    // строка 25 px + поля 16 px) нарисована по низу экрана и залезает в тайл
+    // (стартует с y=26) на ~17 px; стартовая позиция -3 ставила низ карточки
+    // на ~187 против верха плашки ~173 — перекрывала её. В градиентном режиме
+    // — прежние значения, пиксель-в-пиксель.
     if (weather_card_ != nullptr) {
-        lv_obj_set_style_bg_opa(weather_card_, LV_OPA_60, 0);
+        lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_TRANSP, 0);
+        lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
+        if (lbl_weather_) lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
     }
     if (lbl_nowplaying_ != nullptr) {
+        // полосу «сейчас играет» не трогаем: тёмная плашка с светлым текстом
+        // читаема и на белом; ниже карточки она не залезает
         lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
+    }
+    // сцена погоды перерисовывается под новую палитру обоев
+    if (scene_area_ != nullptr) {
+        scene_kind_ = -1;
+        RebuildScene(SceneKind(Weather::GetInstance().Get().code));
     }
     UpdateDots();
 }
