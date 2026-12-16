@@ -195,4 +195,8 @@ private:
     bool press_active_ = false;
     lv_timer_t* timer_ = nullptr;
     lv_timer_t* state_timer_ = nullptr;
+    // последний увиденный raw lv_font_t* из LvglTheme (для детекта подмены
+    // assets-шрифтом). НЕ пишем в LVGL-style: LvglBuiltInFont живёт в
+    // shared_ptr и умирает при SetTextFont, указатель в стайле был бы dangling.
+    const lv_font_t* last_text_font_ = nullptr;
 };

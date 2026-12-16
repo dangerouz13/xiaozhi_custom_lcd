@@ -125,9 +125,16 @@ uint32_t AdaptOnWhite(uint32_t v) {
 bool g_scene_dark = true;
 uint32_t SC(uint32_t v) { return g_scene_dark ? v : AdaptOnWhite(v); }
 
-// Текст сток-ui рисуется шрифтом темы (к базовому subset примешан common cbin
-// из assets-партиции и динамические глифы из чат-payload'ов). Наши объекты —
-// тем же, иначе кириллица/CJK молча не рисуются.
+// Читаем live-шрифт темы (нужен только для проверки наличия кириллицы и для
+// детекта момента подмены assets-шрифтом). НИКОГДА не сохраняем в LVGL-style:
+// LvglBuiltInFont живёт внутри shared_ptr в LvglTheme и переживает assets::Apply
+// ровно до SetTextFont на экране — указатель из theme->text_font()->font()
+// в стайле становится dangling при первом же refresh, LVGL layout вызывает
+// font->get_glyph_dsc как по NULL-указателю и падает boot-loop (PC=0).
+// Рендер нашего текста идёт через inheritance от screen_: stock SetTextFont
+// (assets::Apply) сам инвалидирует все объекты LVGL-дерева экрана через
+// lv_obj_report_style_change. Волновой оверлей живёт в lv_layer_top(), вне
+// дерева screen_ — его инвалидируем вручную в StateTimerCb при смене font.
 const lv_font_t* UiTextFont() {
     auto& tm = LvglThemeManager::GetInstance();
     LvglTheme* th = tm.GetTheme("light");
@@ -135,11 +142,6 @@ const lv_font_t* UiTextFont() {
     if (th == nullptr) return nullptr;
     auto f = th->text_font();
     return f == nullptr ? nullptr : f->font();
-}
-
-void ApplyUiFont(lv_obj_t* o) {
-    const lv_font_t* f = UiTextFont();
-    if (f != nullptr) lv_obj_set_style_text_font(o, f, 0);
 }
 
 // Есть ли в текущем шрифте кириллица (буква «Л», fallback-цепочка учитывается).
@@ -155,7 +157,6 @@ bool UiHasCyrillic() {
 
 lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
     lv_obj_t* l = lv_label_create(parent);
-    ApplyUiFont(l);
     lv_obj_set_style_text_color(l, Col(color), 0);
     lv_label_set_text(l, text);
     return l;
@@ -165,8 +166,6 @@ lv_obj_t* NewBtn(lv_obj_t* parent, const char* text, int w, int h, lv_event_cb_t
     lv_obj_t* b = lv_button_create(parent);
     lv_obj_set_size(b, w, h);
     lv_obj_t* l = lv_label_create(b);
-    ApplyUiFont(b);
-    ApplyUiFont(l);
     lv_label_set_text(l, text);
     lv_obj_center(l);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
@@ -1218,9 +1217,30 @@ void LcdUI::BuildMusicPage(lv_obj_t* tile) {
 
 // ---------------- индикатор состояния ассистента ----------------
 
+// Волновой оверлей живёт в lv_layer_top() — LVGL при set_style_text_font на
+// screen его НЕ инвалидирует (lv_obj_report_style_change обходит d->screens[],
+// не top-layer). Инвалидируем волновые children рекурсивно: lv_obj_refresh_style
+// очищает style-кэш prop-а и инвалидирует layout, после чего label перерисует
+// текст наследованным новым шрифтом. Вызывается ОДИН раз при смене указателя.
+static void RefreshFontSubtree(lv_obj_t* o) {
+    if (o == nullptr) return;
+    lv_obj_refresh_style(o, LV_PART_ANY, LV_STYLE_TEXT_FONT);
+    uint32_t n = lv_obj_get_child_count(o);
+    for (uint32_t i = 0; i < n; ++i) RefreshFontSubtree(lv_obj_get_child(o, (int32_t)i));
+}
+
 void LcdUI::StateTimerCb(lv_timer_t* t) {
     auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
     if (!ui || ui->lbl_state_ == nullptr) return;
+    // Смена указателя шрифта темы (assets::Apply -> stock SetTextFont на screen
+    // или LvglThemeManager::SetTheme). LVGL сам инвалидирует дерево screen_
+    // (lv_obj_refresh_style с inheritable prop рекурсивно инвалидирует детей),
+    // но top_layer не трогает. Инвалидируем wave subtree явно.
+    const lv_font_t* now_font = UiTextFont();
+    if (now_font != ui->last_text_font_) {
+        if (ui->last_text_font_ != nullptr) RefreshFontSubtree(ui->wave_panel_);
+        ui->last_text_font_ = now_font;
+    }
     DeviceState st = Application::GetInstance().GetDeviceState();
     const char* txt = "";
     uint32_t col = 0x2BE864;
