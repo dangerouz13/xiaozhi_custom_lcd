@@ -812,6 +812,9 @@ void LcdUI::SetFaceSuppressed(bool on) {
     lvgl_port_lock(3000);
     if (on) {
         if (scene_area_ == nullptr && tiles_[0] != nullptr) BuildWeatherScene(tiles_[0]);
+        // карточка создаётся раньше scene_area_ в child-листе tile[0]; без
+        // move_foreground облако/солнце рисуются поверх её текста
+        if (weather_card_ != nullptr) lv_obj_move_foreground(weather_card_);
     } else if (scene_area_ != nullptr) {
         // удаляем сцену целиком, чтобы от «шва» с фоном не оставалось полосок
         lv_obj_del(scene_area_);
@@ -820,16 +823,16 @@ void LcdUI::SetFaceSuppressed(bool on) {
         lbl_scene_desc_ = nullptr;
         scene_kind_ = -1;
     }
-    // сцена поверх карточки погоды (оба в tile[0], сцена шире и с фоном) —
-    // прячем карточку на время анимированной погоды, показываем с глазами.
     SyncWeatherCardVisibility();
     lvgl_port_unlock();
 }
 
 void LcdUI::SyncWeatherCardVisibility() {
     if (weather_card_ == nullptr) return;
-    const bool show = weather_on_ && scene_area_ == nullptr;
-    if (show) lv_obj_clear_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+    // Карточка живёт НАД сценой: scene_area_ перекрывает её по z-order, но
+    // lv_obj_move_foreground (в SetFaceSuppressed) поднимает карточку поверх
+    // детей сцены, поэтому погода читается и при анимированной сцене, и без неё.
+    if (weather_on_) lv_obj_clear_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
     else lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -839,7 +842,9 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     // и всегда поверх глаз.
     weather_card_ = lv_obj_create(tile);
     lv_obj_remove_style_all(weather_card_);
-    lv_obj_set_size(weather_card_, kW - 24, 66);
+    // 48 px = две строки (текущая + мин/макс/влажн.) + поля. Третья строка
+    // (город) в карточку не ставим — она упиралась в глаза сверху и резалась.
+    lv_obj_set_size(weather_card_, kW - 24, 48);
     // на белых обоях карточка прозрачная и поднята над плашкой ассистента
     // (детали — в ApplyFgPalette); на градиенте — исходные -3 / OPA_60
     lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
@@ -857,10 +862,10 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_label_set_text(lbl_weather_, "");
     lv_obj_center(lbl_weather_);
 
-    SyncWeatherCardVisibility();  // учтёт и настройку weather_on_ и активную сцену
+    SyncWeatherCardVisibility();  // учтёт настройку weather_on_
 
     // Строка «сейчас играет»: узкая полупрозрачная полоса НАД карточкой погоды.
-    // Карточка (66 px, BOTTOM_MID y=-3) занимает низ страницы; ставим метку на
+    // Карточка (48 px, BOTTOM_MID) занимает низ страницы; ставим метку на
     // 2 px выше её верха, чтобы не перекрывать ни текст погоды, ни точки-навигацию
     // (точки — на самом низу экрана). Сверху глаза (canvas) — метка рисуется позже
     // canvas и полупрозрачна, поэтому глаза видны сквозь неё.
@@ -876,8 +881,9 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
         lv_obj_set_style_pad_hor(lbl_nowplaying_, 6, 0);
         lv_obj_set_style_pad_ver(lbl_nowplaying_, 2, 0);
         lv_label_set_text(lbl_nowplaying_, "");
-        // -3 (отступ карточки) - 66 (её высота) - 2 (зазор) = -71 от низа тайла
-        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, -71);
+        // над верхом карточки (48 px): wall_on -3 - 48 - 2 = -53;
+        // wall_off -19 - 48 - 2 = -69
+        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -53 : -69);
         lv_obj_add_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);  // пусто — не показываем
     }
 }
@@ -1355,9 +1361,12 @@ void LcdUI::ApplyFgPalette() {
         if (lbl_weather_) lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
     }
     if (lbl_nowplaying_ != nullptr) {
-        // полосу «сейчас играет» не трогаем: тёмная плашка с светлым текстом
+        // полосе «сейчас играет» не трогаем: тёмная плашка со светлым текстом
         // читаема и на белом; ниже карточки она не залезает
         lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
+        // карточка сменила y-смещение (wall_on_ -3 / wall_off -19) при переключении
+        // обоев — держим метку на 2 px над её верхом (48 px высота)
+        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -53 : -69);
     }
     // сцена погоды перерисовывается под новую палитру обоев
     if (scene_area_ != nullptr) {
@@ -1847,9 +1856,11 @@ void LcdUI::TimerCb(lv_timer_t* t) {
             WeatherTempDeg(t_now, sizeof(t_now), w.temp);
             WeatherTempDeg(t_min, sizeof(t_min), w.temp_min);
             WeatherTempDeg(t_max, sizeof(t_max), w.temp_max);
-            // город берём из того же снимка, что и температура (w.city)
-            snprintf(s, sizeof(s), "%s\n%s°, %s\nмин %s° / макс %s°, влажн. %d%%",
-                     w.city.c_str(), t_now,
+            // город не пишем: карточка на странице глаз узкая, третья строка
+            // упиралась в canvas глаз и резалась. Город остаётся в подписи
+            // анимированной сцены (lbl_scene_desc_) и в таскбаре.
+            snprintf(s, sizeof(s), "%s°, %s\nмин %s° / макс %s°, влажн. %d%%",
+                     t_now,
                      Weather::CodeToRu(w.code), t_min, t_max, w.humidity);
             lv_label_set_text(ui->lbl_weather_, s);
         } else {
