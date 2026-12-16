@@ -50,8 +50,9 @@ set(SOURCES "audio/audio_codec.cc"
             "face/sd_music.cc"
             "face/weather.cc"
             "face/media_tools.cc"
-            "face/skill_launcher.cc"
-            "main.cc"
+             "face/skill_launcher.cc"
+             "face/wave_cover.cc"
+             "main.cc"
             )
 
 set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "face" "boards/common")

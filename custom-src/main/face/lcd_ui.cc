@@ -11,6 +11,7 @@
 #include "sd_music.h"
 #include "weather.h"
 #include "skill_launcher.h"
+#include "wave_cover.h"
 
 #include <wifi_manager.h>
 #include <board.h>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <esp_timer.h>
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 
 #define TAG "LcdUI"
 
@@ -50,6 +52,28 @@ void LcdUiPushNowPlaying(const std::string& text) {
 std::string LcdUiGetNowPlaying() {
     std::lock_guard<std::mutex> lk(g_np_mutex);
     return g_np_text;
+}
+
+// ---------------- оверлей «Волны»: состояние вне LVGL ----------------
+// wanted переключают кнопка «Волна»/оверлей (LVGL-таск) и «Стоп», заголовок
+// пишет SetChatMessage (таск протокола). LVGL-мутаций здесь нет, всё под
+// примитивами; в LVGL-объекты состояние переносит RefreshWave (StateTimerCb).
+static std::atomic<bool> g_wave_wanted{false};
+static std::mutex g_wave_mutex;
+static std::string g_wave_title;        // последний заголовок «Артист - Трек»
+static uint32_t g_wave_title_seq = 0;   // менялся — ставим заголовок и обложку
+
+void LcdUiWaveTitleCandidate(const char* role, const char* content) {
+    if (!g_wave_wanted.load(std::memory_order_relaxed)) return;
+    if (role == nullptr || content == nullptr) return;
+    if (strcmp(role, "user") != 0) return;            // эхо реплик пользователя
+    const size_t len = strlen(content);
+    if (len < 4 || len > 120) return;
+    if (strstr(content, " - ") == nullptr) return;    // формат серверного тайтла
+    std::lock_guard<std::mutex> lk(g_wave_mutex);
+    if (g_wave_title_seq != 0 && g_wave_title == content) return;  // тот же трек
+    g_wave_title = content;
+    ++g_wave_title_seq;
 }
 
 namespace {
@@ -832,9 +856,11 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
     if (auto* def = static_cast<const SkillDef*>(lv_obj_get_user_data(btn))) {
         // «Стоп» — отдельный путь: фраза кросс-стопа в SkillLauncher::StopAll()
         if (strcmp(def->label, "Стоп") == 0) {
+            g_wave_wanted.store(false);  // снимаем и оверлей «Волны»
             SkillLauncher::StopAll();
             return;
         }
+        if (strcmp(def->label, "Волна") == 0) g_wave_wanted.store(true);
         SkillLauncher::Launch(*def);
     }
 }
@@ -879,6 +905,139 @@ void LcdUI::BuildSkillPage(lv_obj_t* tile) {
     lv_obj_t* hint = NewLabel(tile, "кнопки = голосовые команды", 0x6B7488);
     int last_row_bottom = y0 + ((rows > 0 ? rows : 1) - 1) * (bh + gy) + bh;
     lv_obj_set_pos(hint, x0, last_row_bottom + 4);
+}
+
+// ---------------- оверлей «Волны» ----------------
+// Полноэкранная модалка на lv_layer_top(): обложка, заголовок трека и четыре
+// серверные фразы навыка «волна». ВАЖНО: любая кнопка уходит на сервер как
+// «распознанная» речь (wake-word detect), а сервер на неё сбрасывает текущую
+// озвучку (client_abort) — волна останавливается, но скилл выполняется:
+// лайк/диз/пропуск играются, следующая волна продолжается новым треком.
+// Фразы точно совпадают с роутингом fast_skills_bridge (проверено на сервере).
+struct WaveCmd {
+    const char* label;
+    const char* phrase;
+};
+
+static const WaveCmd kWaveCmds[] = {
+    {"Лайк",   "мне нравится"},
+    {"Диз",    "не нравится"},
+    {"Дальше", "пропусти"},
+    {"Стоп",   "стоп волна"},
+};
+
+void LcdUI::WaveBtnCb(lv_event_t* e) {
+    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    if (!btn) return;
+    LcdUiTouchMark();
+    auto* def = static_cast<const WaveCmd*>(lv_obj_get_user_data(btn));
+    if (!def) return;
+    XiaozhiSendSkillText(def->phrase);
+    // «Стоп» прячет оверлей через флаг: удалять панель из её же колбэка нельзя
+    if (def == &kWaveCmds[3]) g_wave_wanted.store(false);
+}
+
+void LcdUI::BuildWaveOverlay() {
+    wave_panel_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(wave_panel_);
+    lv_obj_set_size(wave_panel_, kW, kH);
+    lv_obj_set_pos(wave_panel_, 0, 0);
+    lv_obj_set_style_bg_color(wave_panel_, Col(0x070A10), 0);
+    lv_obj_set_style_bg_opa(wave_panel_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(wave_panel_, LV_OBJ_FLAG_CLICKABLE);  // гасим тапы до страниц
+    lv_obj_add_event_cb(wave_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
+                        LV_EVENT_CLICKED, nullptr);
+
+    // обложка 120x120 по центру сверху; до декода — плейсхолдер
+    wave_cover_ph_ = NewLabel(wave_panel_, "обложка...", 0x6B7488);
+    lv_obj_set_size(wave_cover_ph_, 120, 120);
+    lv_obj_set_pos(wave_cover_ph_, (kW - 120) / 2, 8);
+    lv_obj_set_style_text_align(wave_cover_ph_, LV_TEXT_ALIGN_CENTER, 0);
+    wave_cover_img_ = lv_image_create(wave_panel_);
+    lv_obj_set_size(wave_cover_img_, 120, 120);
+    lv_obj_set_pos(wave_cover_img_, (kW - 120) / 2, 8);
+    lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+
+    wave_title_ = NewLabel(wave_panel_, "Ожидаем трек...", 0xDCE6F5);
+    lv_obj_set_width(wave_title_, kW - 16);
+    lv_obj_set_pos(wave_title_, 8, 134);
+    lv_label_set_long_mode(wave_title_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(wave_title_, LV_TEXT_ALIGN_CENTER, 0);
+
+    // ряд из трёх кнопок + широкий красный «Стоп» внизу
+    static const int kWaveX[3] = {6, 111, 216};
+    for (int i = 0; i < 3; ++i) {
+        lv_obj_t* b = NewBtn(wave_panel_, kWaveCmds[i].label, 98, 28, WaveBtnCb);
+        lv_obj_set_user_data(b, (void*)&kWaveCmds[i]);
+        lv_obj_set_pos(b, kWaveX[i], 166);
+    }
+    lv_obj_t* stop = NewBtn(wave_panel_, kWaveCmds[3].label, kW - 16, 32, WaveBtnCb);
+    lv_obj_set_user_data(stop, (void*)&kWaveCmds[3]);
+    lv_obj_set_pos(stop, 8, 200);
+    lv_obj_set_style_bg_color(stop, Col(0x8A2A2A), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, LV_PART_MAIN);
+}
+
+void LcdUI::DestroyWaveOverlay() {
+    if (wave_panel_ != nullptr) {
+        lv_obj_del(wave_panel_);
+        wave_panel_ = nullptr;
+    }
+    wave_cover_img_ = nullptr;
+    wave_cover_ph_ = nullptr;
+    wave_title_ = nullptr;
+    // при следующем открытии заголовок и обложка ставятся заново
+    wave_title_seq_ = 0;
+    if (wave_pixels_ != nullptr) {
+        heap_caps_free(wave_pixels_);
+        wave_pixels_ = nullptr;
+    }
+    std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+    WaveCoverCancel();
+}
+
+// Единственный владелец LVGL-объектов оверлея — StateTimerCb (lock уже взят).
+void LcdUI::RefreshWave() {
+    const bool want = g_wave_wanted.load(std::memory_order_relaxed);
+    if (wave_panel_ == nullptr) {
+        if (want) BuildWaveOverlay();
+        return;
+    }
+    if (!want) {
+        DestroyWaveOverlay();
+        return;
+    }
+
+    // заголовок трека из SetChatMessage (таск протокола пишет в g_wave_*)
+    std::string title;
+    uint32_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_wave_mutex);
+        seq = g_wave_title_seq;
+        if (seq != wave_title_seq_ && !g_wave_title.empty()) title = g_wave_title;
+    }
+    if (!title.empty()) {
+        wave_title_seq_ = seq;
+        lv_label_set_text(wave_title_, title.c_str());
+        WaveCoverRequest(title.c_str());
+    }
+
+    // обложка: wave_cover владеет буфером до Take, дальше — мы
+    uint8_t* px = nullptr;
+    size_t len = 0;
+    uint32_t w = 0, h = 0, stride = 0;
+    if (WaveCoverTake(&px, &len, &w, &h, &stride)) {
+        lv_image_set_src(wave_cover_img_, NULL);   // отвязываем старый дескриптор
+        if (wave_pixels_ != nullptr) heap_caps_free(wave_pixels_);
+        wave_pixels_ = px;
+        lv_draw_buf_init(&wave_dsc_, w, h, LV_COLOR_FORMAT_RGB565, stride, px,
+                         (uint32_t)len);
+        lv_image_set_src(wave_cover_img_, &wave_dsc_);
+        lv_image_set_inner_align(wave_cover_img_, LV_IMAGE_ALIGN_STRETCH);
+        lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+        if (wave_cover_ph_ != nullptr)
+            lv_obj_add_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void LcdUI::BuildMusicPage(lv_obj_t* tile) {
@@ -957,6 +1116,7 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
         lv_label_set_text(ui->lbl_state_, txt);
         lv_obj_set_style_text_color(ui->lbl_state_, Col(col), 0);
     }
+    ui->RefreshWave();  // оверлей «Волны» (show/hide, заголовок, обложка)
 }
 
 // ---------------- фон и страницы ----------------

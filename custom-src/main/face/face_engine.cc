@@ -1084,6 +1084,7 @@ bool FaceLcdDisplay::SetEmotion(const char* emotion) {
 void FaceLcdDisplay::SetChatMessage(const char* role, const char* content) {
     SpiLcdDisplay::SetChatMessage(role, content);  // штатный рендер субтитров
     if (content == nullptr) return;
+    LcdUiWaveTitleCandidate(role, content);        // оверлей «Волны»: тайтл трека
     static const char kPrefix[] = "Включаю ";      // реплика навыка-проигрывателя
     const size_t plen = sizeof(kPrefix) - 1;       // длина без завершающего '\0'
     if (strncmp(content, kPrefix, plen) != 0) return;

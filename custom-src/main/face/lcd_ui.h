@@ -21,6 +21,12 @@ std::string LcdUiGetNowPlaying();
 void LcdUiTouchMark();
 bool LcdUiTouchOnUi();
 
+// Кандидат в заголовок трека из SetChatMessage (хук в face_engine). Если
+// оверлей «Волны» активен, роль «user», текст вида «Артист - Трек» и он не
+// равен предыдущему — запоминаем: LVGL-таймер поставит заголовок и запросит
+// обложку. Безопасно из любого таска (мьютекс, без LVGL-вызовов).
+void LcdUiWaveTitleCandidate(const char* role, const char* content);
+
 // Калибровка тача: смещение (dx,dy), флип осей и тест-маркер (под LVGL-lock из indev)
 void LcdUiTouchInitCalib();
 void LcdUiTouchApplyCalib(int& x, int& y);   // применить смещение/флип к точке
@@ -91,6 +97,7 @@ private:
     static void MusicPosCb(lv_event_t* e);
 
     static void SkillBtnCb(lv_event_t* e);   // запуск скилла по кнопке
+    static void WaveBtnCb(lv_event_t* e);    // кнопка оверлея «Волны»
 
     void BuildTaskbar(lv_obj_t* parent);
     void BuildPages(lv_obj_t* parent);
@@ -111,6 +118,13 @@ private:
     void RefreshMusicWidgets();
     void RefreshNowPlaying();   // строка «сейчас играет» на странице глаз
 
+    // оверлей «Волны» (lv_layer_top, поверх всего): обложка + заголовок +
+    // Лайк/Диз/Дальше/Стоп. Строится/снимается из StateTimerCb по флагу
+    // g_wave_wanted (его выставляют LVGL-таск и SetChatMessage-таск).
+    void BuildWaveOverlay();      // под LVGL-lock
+    void DestroyWaveOverlay();    // под LVGL-lock
+    void RefreshWave();           // из StateTimerCb: show/hide + заголовок + обложка
+
     lv_obj_t* screen_ = nullptr;
     lv_obj_t* pager_ = nullptr;
     // глаза, радио, музыка, скиллы (кнопки запуска серверных голос-скиллов)
@@ -129,6 +143,15 @@ private:
     lv_obj_t* weather_card_ = nullptr;  // полупрозрачная подложка под текст
     lv_obj_t* lbl_nowplaying_ = nullptr; // строка «сейчас играет» над карточкой погоды
     bool np_server_active_ = false;      // показываем серверный тайтл (сброс при уходе из Speaking)
+
+    // оверлей «Волны»: обложка/заголовок/кнопки на lv_layer_top()
+    lv_obj_t* wave_panel_ = nullptr;
+    lv_obj_t* wave_cover_img_ = nullptr;
+    lv_obj_t* wave_cover_ph_ = nullptr;  // плейсхолдер «обложка...» до первого декода
+    lv_obj_t* wave_title_ = nullptr;
+    lv_image_dsc_t wave_dsc_ = {};       // дескриптор текущей обложки (данные — wave_pixels_)
+    uint8_t* wave_pixels_ = nullptr;     // пиксели обложки (heap_caps_free при замене/снятии)
+    uint32_t wave_title_seq_ = 0;        // последний показанный номер заголовка
 
     // страница радио (компактная: что играет / кнопки / громкость)
     lv_obj_t* btn_radio_play_ = nullptr;
