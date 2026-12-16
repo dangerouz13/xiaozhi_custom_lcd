@@ -138,6 +138,9 @@ cp server/patch_skill_button.py <repo>/server/custom_src/
 
 ## Установка
 
+> **Сборка и релиз:** подробная инструкция — [BUILD.md](BUILD.md), готовые прошивки —
+> [GitHub Releases](https://github.com/dangerouz13/xiaozhi_custom_v1/releases).
+
 ### Вариант А: скриптом
 ```bash
 git clone https://github.com/78/xiaozhi-esp32.git
