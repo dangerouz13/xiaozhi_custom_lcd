@@ -105,6 +105,10 @@ private:
     void BuildEyesPage(lv_obj_t* tile);
     void BuildWeatherScene(lv_obj_t* tile);   // анимированная погода вместо глаз
     void RebuildScene(int kind);              // перестроить сцену под новую погоду
+    // единая точка истины для LV_OBJ_FLAG_HIDDEN на weather_card_: показываем
+    // только когда карточка включена в настройках И анимированная сцена не
+    // активна (иначе текст накладывается поверх сцены)
+    void SyncWeatherCardVisibility();
     void BuildRadioPage(lv_obj_t* tile);
     void BuildMusicPage(lv_obj_t* tile);
     void BuildSkillPage(lv_obj_t* tile);   // кнопки запуска серверных скиллов

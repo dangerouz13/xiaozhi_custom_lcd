@@ -125,16 +125,19 @@ uint32_t AdaptOnWhite(uint32_t v) {
 bool g_scene_dark = true;
 uint32_t SC(uint32_t v) { return g_scene_dark ? v : AdaptOnWhite(v); }
 
-// Читаем live-шрифт темы (нужен только для проверки наличия кириллицы и для
-// детекта момента подмены assets-шрифтом). НИКОГДА не сохраняем в LVGL-style:
-// LvglBuiltInFont живёт внутри shared_ptr в LvglTheme и переживает assets::Apply
-// ровно до SetTextFont на экране — указатель из theme->text_font()->font()
-// в стайле становится dangling при первом же refresh, LVGL layout вызывает
-// font->get_glyph_dsc как по NULL-указателю и падает boot-loop (PC=0).
-// Рендер нашего текста идёт через inheritance от screen_: stock SetTextFont
-// (assets::Apply) сам инвалидирует все объекты LVGL-дерева экрана через
-// lv_obj_report_style_change. Волновой оверлей живёт в lv_layer_top(), вне
-// дерева screen_ — его инвалидируем вручную в StateTimerCb при смене font.
+// Читаем live-шрифт темы (только для проверки наличия кириллицы и детекта
+// подмены assets-шрифтом). НИКОГДА не сохраняем указатель в LVGL-style:
+// LvglBuiltInFont живёт в shared_ptr LvglTheme, при смене темы LvglThemeManager
+// его удаляет — raw lv_font_t* в local-стиле становится dangling, LVGL layout
+// вызывает font->get_glyph_dsc как по NULL и падает boot-loop (PC=0).
+// Рендер объектов на screen_ идёт через inheritance: stock LcdDisplay::SetupUI
+// и SetTheme ставят text_font на screen_ (lv_obj_set_style_text_font с
+// inheritable prop рекурсивно инвалидирует детей через refresh_children_style).
+// Волновой оверлей живёт в lv_layer_top() — его дети НЕ наследуют от screen_
+// (родительская цепочка уходит в top_layer, не в screen_). Для wave_panel_
+// ставим ШРИФТ-КОПИЮ локально (см. UiFontCopy): копия живёт в статике,
+// LVGL-style всегда валиден; при смене исходного шрифта меняем слот — дети
+// получают инвалидацию автоматически через set_style_text_font.
 const lv_font_t* UiTextFont() {
     auto& tm = LvglThemeManager::GetInstance();
     LvglTheme* th = tm.GetTheme("light");
@@ -142,6 +145,25 @@ const lv_font_t* UiTextFont() {
     if (th == nullptr) return nullptr;
     auto f = th->text_font();
     return f == nullptr ? nullptr : f->font();
+}
+
+// Копия lv_font_t в статике. lv_font_t — POD: указатели на get_glyph_dsc /
+// get_glyph_bitmap / dsc-таблицы / fallback — в flash прошивки, живы всегда.
+// Два слота чередуем при смене источника: LVGL кэширует глифы по паре
+// (font ptr, codepoint), новый указатель сбрасывает устаревшие записи кэша.
+// Вызывать только под LVGL-lock (StateTimerCb / BuildWaveOverlay / RefreshWave).
+const lv_font_t* UiFontCopy() {
+    static lv_font_t s_slot[2];
+    static uint32_t s_ix = 0;
+    static const lv_font_t* s_src = nullptr;
+    const lv_font_t* src = UiTextFont();
+    if (src == nullptr) return nullptr;
+    if (src != s_src) {
+        s_ix ^= 1u;
+        std::memcpy(&s_slot[s_ix], src, sizeof(lv_font_t));
+        s_src = src;
+    }
+    return &s_slot[s_ix];
 }
 
 // Есть ли в текущем шрифте кириллица (буква «Л», fallback-цепочка учитывается).
@@ -797,7 +819,17 @@ void LcdUI::SetFaceSuppressed(bool on) {
         lbl_scene_desc_ = nullptr;
         scene_kind_ = -1;
     }
+    // сцена поверх карточки погоды (оба в tile[0], сцена шире и с фоном) —
+    // прячем карточку на время анимированной погоды, показываем с глазами.
+    SyncWeatherCardVisibility();
     lvgl_port_unlock();
+}
+
+void LcdUI::SyncWeatherCardVisibility() {
+    if (weather_card_ == nullptr) return;
+    const bool show = weather_on_ && scene_area_ == nullptr;
+    if (show) lv_obj_clear_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
 }
 
 
@@ -824,7 +856,7 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_label_set_text(lbl_weather_, "");
     lv_obj_center(lbl_weather_);
 
-    if (!weather_on_) lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
+    SyncWeatherCardVisibility();  // учтёт и настройку weather_on_ и активную сцену
 
     // Строка «сейчас играет»: узкая полупрозрачная полоса НАД карточкой погоды.
     // Карточка (66 px, BOTTOM_MID y=-3) занимает низ страницы; ставим метку на
@@ -1002,6 +1034,12 @@ void LcdUI::BuildWaveOverlay() {
     lv_obj_add_flag(wave_panel_, LV_OBJ_FLAG_CLICKABLE);  // гасим тапы до страниц
     lv_obj_add_event_cb(wave_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
                         LV_EVENT_CLICKED, nullptr);
+    // Шрифт темы ставим ЛОКАЛЬНО на панель: дети (в т.ч. NewBtn->label)
+    // наследуют от wave_panel_, LVGL при set_style_text_font сам инвалидирует
+    // subtree (inheritable prop). Указатель — копия в статике (UiFontCopy),
+    // не theme-owned raw ptr, dangling после смены темы невозможен.
+    const lv_font_t* wf = UiFontCopy();
+    if (wf != nullptr) lv_obj_set_style_text_font(wave_panel_, wf, 0);
 
     // Статика без кириллицы в шрифте — ASCII: динамические глифы сервер шлёт
     // только с чат-текстом, для надписей кнопок их неоткуда взять.
@@ -1217,29 +1255,21 @@ void LcdUI::BuildMusicPage(lv_obj_t* tile) {
 
 // ---------------- индикатор состояния ассистента ----------------
 
-// Волновой оверлей живёт в lv_layer_top() — LVGL при set_style_text_font на
-// screen его НЕ инвалидирует (lv_obj_report_style_change обходит d->screens[],
-// не top-layer). Инвалидируем волновые children рекурсивно: lv_obj_refresh_style
-// очищает style-кэш prop-а и инвалидирует layout, после чего label перерисует
-// текст наследованным новым шрифтом. Вызывается ОДИН раз при смене указателя.
-static void RefreshFontSubtree(lv_obj_t* o) {
-    if (o == nullptr) return;
-    lv_obj_refresh_style(o, LV_PART_ANY, LV_STYLE_TEXT_FONT);
-    uint32_t n = lv_obj_get_child_count(o);
-    for (uint32_t i = 0; i < n; ++i) RefreshFontSubtree(lv_obj_get_child(o, (int32_t)i));
-}
-
 void LcdUI::StateTimerCb(lv_timer_t* t) {
     auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
     if (!ui || ui->lbl_state_ == nullptr) return;
-    // Смена указателя шрифта темы (assets::Apply -> stock SetTextFont на screen
-    // или LvglThemeManager::SetTheme). LVGL сам инвалидирует дерево screen_
-    // (lv_obj_refresh_style с inheritable prop рекурсивно инвалидирует детей),
-    // но top_layer не трогает. Инвалидируем wave subtree явно.
+    // Смена указателя шрифта темы. LVGL сам инвалидирует дерево screen_
+    // (inheritable prop + refresh_children_style), но top_layer не трогает.
+    // Для wave_panel_ (живёт в lv_layer_top) ставим ШРИФТ-КОПИЮ локально:
+    // копия в статике (UiFontCopy) переживает подмену theme text_font, дети
+    // волнового оверлея получают инвалидацию через set_style_text_font.
     const lv_font_t* now_font = UiTextFont();
     if (now_font != ui->last_text_font_) {
-        if (ui->last_text_font_ != nullptr) RefreshFontSubtree(ui->wave_panel_);
         ui->last_text_font_ = now_font;
+        if (ui->wave_panel_ != nullptr) {
+            const lv_font_t* copy = UiFontCopy();
+            if (copy != nullptr) lv_obj_set_style_text_font(ui->wave_panel_, copy, 0);
+        }
     }
     DeviceState st = Application::GetInstance().GetDeviceState();
     const char* txt = "";
@@ -1435,10 +1465,8 @@ void LcdUI::SetWeatherOn(bool on) {
     weather_on_ = on;
     Settings s("ui", true);
     s.SetBool("wthr", on);
-    if (weather_card_ != nullptr) {
-        if (on) lv_obj_clear_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
-        else lv_obj_add_flag(weather_card_, LV_OBJ_FLAG_HIDDEN);
-    }
+    // не показываем карточку, если активна анимированная сцена — она поверх
+    SyncWeatherCardVisibility();
 }
 
 bool LcdUI::SetPageOn(int idx, bool on) {
