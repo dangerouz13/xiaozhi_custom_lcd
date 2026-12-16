@@ -1,0 +1,12 @@
+err*.txt
+*.log
+__pycache__/
+*.pyc
+build/
+sdkconfig
+sdkconfig.old
+sdkconfig.defaults.local
+managed_components/
+.espressif/
+dist/
+.venv/
