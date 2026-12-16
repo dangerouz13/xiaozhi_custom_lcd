@@ -101,6 +101,8 @@ private:
     static void WaveCloseBtnCb(lv_event_t* e);  // X: свернуть оверлей, музыка играет
     static void WaveVolDownCb(lv_event_t* e);    // −10% системной громкости (codec out)
     static void WaveVolUpCb(lv_event_t* e);      // +10% системной громкости (codec out)
+    static void WaveLikeBtnCb(lv_event_t* e);    // Лайк: добавить текущий трек в нравится
+    static void WaveSkipBtnCb(lv_event_t* e);    // След.: пропустить текущий трек
 
     void BuildTaskbar(lv_obj_t* parent);
     void BuildPages(lv_obj_t* parent);

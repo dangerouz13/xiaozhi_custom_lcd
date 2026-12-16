@@ -25,7 +25,7 @@
 2. Клонируем этот репозиторий:
 
    ```bash
-   git clone https://github.com/dangerouz13/xiaozhi_custom_v1.git
+   git clone https://github.com/dangerouz13/xiaozhi_custom_lcd.git
    ```
 
 3. Накладываем кастом поверх базы:
