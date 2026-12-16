@@ -10,4 +10,4 @@ managed_components/
 .espressif/
 dist/
 .venv/
-AGENT.md
+AGENTS.md
