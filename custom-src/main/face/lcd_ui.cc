@@ -16,6 +16,10 @@
 #include <wifi_manager.h>
 #include <board.h>
 #include "settings.h"
+// Шрифт темы сток-ui (LvglTheme): базовый subset + common cbin из assets +
+// динамические глифы из серверных payload'ов. Штатный дефолтный lv_font у
+// наших label кириллицы/иероглифов не имеет — рисуем шрифтом темы.
+#include "lvgl_theme.h"
 
 #include <time.h>
 #include <string>
@@ -59,12 +63,15 @@ std::string LcdUiGetNowPlaying() {
 // пишет SetChatMessage (таск протокола). LVGL-мутаций здесь нет, всё под
 // примитивами; в LVGL-объекты состояние переносит RefreshWave (StateTimerCb).
 static std::atomic<bool> g_wave_wanted{false};
+// Сессия «Волны»: «Волна» открыла оверлей и играет до «Стоп». Кнопка X лишь
+// сворачивает оверлей (wanted=false), музыка играет; новый трек переоткрывает.
+static std::atomic<bool> g_wave_session{false};
 static std::mutex g_wave_mutex;
 static std::string g_wave_title;        // последний заголовок «Артист - Трек»
 static uint32_t g_wave_title_seq = 0;   // менялся — ставим заголовок и обложку
 
 void LcdUiWaveTitleCandidate(const char* role, const char* content) {
-    if (!g_wave_wanted.load(std::memory_order_relaxed)) return;
+    if (!g_wave_session.load(std::memory_order_relaxed)) return;
     if (role == nullptr || content == nullptr) return;
     if (strcmp(role, "user") != 0) return;            // эхо реплик пользователя
     const size_t len = strlen(content);
@@ -74,6 +81,8 @@ void LcdUiWaveTitleCandidate(const char* role, const char* content) {
     if (g_wave_title_seq != 0 && g_wave_title == content) return;  // тот же трек
     g_wave_title = content;
     ++g_wave_title_seq;
+    // свёрнутый кнопкой X оверлей показываем заново на новой волне (новом треке)
+    g_wave_wanted.store(true);
 }
 
 namespace {
@@ -116,8 +125,36 @@ uint32_t AdaptOnWhite(uint32_t v) {
 bool g_scene_dark = true;
 uint32_t SC(uint32_t v) { return g_scene_dark ? v : AdaptOnWhite(v); }
 
+// Текст сток-ui рисуется шрифтом темы (к базовому subset примешан common cbin
+// из assets-партиции и динамические глифы из чат-payload'ов). Наши объекты —
+// тем же, иначе кириллица/CJK молча не рисуются.
+const lv_font_t* UiTextFont() {
+    auto& tm = LvglThemeManager::GetInstance();
+    LvglTheme* th = tm.GetTheme("light");
+    if (th == nullptr) th = tm.GetTheme("dark");
+    if (th == nullptr) return nullptr;
+    auto f = th->text_font();
+    return f == nullptr ? nullptr : f->font();
+}
+
+void ApplyUiFont(lv_obj_t* o) {
+    const lv_font_t* f = UiTextFont();
+    if (f != nullptr) lv_obj_set_style_text_font(o, f, 0);
+}
+
+// Есть ли в текущем шрифте кириллица (буква «Л», fallback-цепочка учитывается).
+// Нет — статичные подписи кнопок ставим ASCII (динамические глифы приходят
+// только вместе с чат-сообщениями, для статики их неоткуда взять).
+bool UiHasCyrillic() {
+    const lv_font_t* f = UiTextFont();
+    if (f == nullptr) return false;
+    lv_font_glyph_dsc_t d = {};
+    return lv_font_get_glyph_dsc(f, 0x041B, &d, 0) && !d.is_placeholder;
+}
+
 lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
     lv_obj_t* l = lv_label_create(parent);
+    ApplyUiFont(l);
     lv_obj_set_style_text_color(l, Col(color), 0);
     lv_label_set_text(l, text);
     return l;
@@ -127,6 +164,8 @@ lv_obj_t* NewBtn(lv_obj_t* parent, const char* text, int w, int h, lv_event_cb_t
     lv_obj_t* b = lv_button_create(parent);
     lv_obj_set_size(b, w, h);
     lv_obj_t* l = lv_label_create(b);
+    ApplyUiFont(b);
+    ApplyUiFont(l);
     lv_label_set_text(l, text);
     lv_obj_center(l);
     if (cb) lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, nullptr);
@@ -856,11 +895,17 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
     if (auto* def = static_cast<const SkillDef*>(lv_obj_get_user_data(btn))) {
         // «Стоп» — отдельный путь: фраза кросс-стопа в SkillLauncher::StopAll()
         if (strcmp(def->label, "Стоп") == 0) {
-            g_wave_wanted.store(false);  // снимаем и оверлей «Волны»
+            g_wave_session.store(false);  // снимаем и оверлей «Волны»
+            g_wave_wanted.store(false);
+            // панель может быть свёрнута (X) и не дойти до сброса в RefreshWave
+            WaveCoverCancel();
             SkillLauncher::StopAll();
             return;
         }
-        if (strcmp(def->label, "Волна") == 0) g_wave_wanted.store(true);
+        if (strcmp(def->label, "Волна") == 0) {
+            g_wave_session.store(true);
+            g_wave_wanted.store(true);
+        }
         SkillLauncher::Launch(*def);
     }
 }
@@ -933,8 +978,18 @@ void LcdUI::WaveBtnCb(lv_event_t* e) {
     auto* def = static_cast<const WaveCmd*>(lv_obj_get_user_data(btn));
     if (!def) return;
     XiaozhiSendSkillText(def->phrase);
-    // «Стоп» прячет оверлей через флаг: удалять панель из её же колбэка нельзя
-    if (def == &kWaveCmds[3]) g_wave_wanted.store(false);
+    // «Стоп» закрывает сессию через флаг: удалять панель из её же колбэка нельзя
+    if (def == &kWaveCmds[3]) {
+        g_wave_session.store(false);
+        g_wave_wanted.store(false);
+    }
+}
+
+// X — только свернуть оверлей: волна продолжает играть, новый трек откроет заново
+void LcdUI::WaveCloseBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    g_wave_wanted.store(false);
 }
 
 void LcdUI::BuildWaveOverlay() {
@@ -948,36 +1003,65 @@ void LcdUI::BuildWaveOverlay() {
     lv_obj_add_event_cb(wave_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
                         LV_EVENT_CLICKED, nullptr);
 
-    // обложка 120x120 по центру сверху; до декода — плейсхолдер
-    wave_cover_ph_ = NewLabel(wave_panel_, "обложка...", 0x6B7488);
-    lv_obj_set_size(wave_cover_ph_, 120, 120);
-    lv_obj_set_pos(wave_cover_ph_, (kW - 120) / 2, 8);
+    // Статика без кириллицы в шрифте — ASCII: динамические глифы сервер шлёт
+    // только с чат-текстом, для надписей кнопок их неоткуда взять.
+    const bool ru = UiHasCyrillic();
+
+    // X — свернуть оверлей (музыка играет). Текст ASCII: читается любым шрифтом
+    wave_close_ = NewBtn(wave_panel_, "X", 28, 24, WaveCloseBtnCb);
+    lv_obj_set_pos(wave_close_, kW - 34, 2);
+
+    // обложка 96x96 по центру сверху; до декода — плейсхолдер
+    wave_cover_ph_ = NewLabel(wave_panel_, ru ? "обложка..." : "cover...", 0x6B7488);
+    lv_obj_set_size(wave_cover_ph_, 96, 96);
+    lv_obj_set_pos(wave_cover_ph_, (kW - 96) / 2, 8);
     lv_obj_set_style_text_align(wave_cover_ph_, LV_TEXT_ALIGN_CENTER, 0);
     wave_cover_img_ = lv_image_create(wave_panel_);
-    lv_obj_set_size(wave_cover_img_, 120, 120);
-    lv_obj_set_pos(wave_cover_img_, (kW - 120) / 2, 8);
+    lv_obj_set_size(wave_cover_img_, 96, 96);
+    lv_obj_set_pos(wave_cover_img_, (kW - 96) / 2, 8);
     lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
 
-    wave_title_ = NewLabel(wave_panel_, "Ожидаем трек...", 0xDCE6F5);
+    wave_title_ = NewLabel(wave_panel_, ru ? "Ожидаем трек..." : "Waiting track...", 0xDCE6F5);
     lv_obj_set_width(wave_title_, kW - 16);
-    lv_obj_set_pos(wave_title_, 8, 134);
+    lv_obj_set_pos(wave_title_, 8, 106);
     lv_label_set_long_mode(wave_title_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(wave_title_, LV_TEXT_ALIGN_CENTER, 0);
 
-    // ряд из трёх кнопок + широкий красный «Стоп» внизу
+    wave_album_ = NewLabel(wave_panel_, "", 0x8A94A8);
+    lv_obj_set_width(wave_album_, kW - 16);
+    lv_obj_set_pos(wave_album_, 8, 132);
+    lv_label_set_long_mode(wave_album_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(wave_album_, LV_TEXT_ALIGN_CENTER, 0);
+
+    static const char* kWaveLatin[4] = {"LIKE", "DIS", "NEXT", "STOP"};
     static const int kWaveX[3] = {6, 111, 216};
     for (int i = 0; i < 3; ++i) {
-        lv_obj_t* b = NewBtn(wave_panel_, kWaveCmds[i].label, 98, 28, WaveBtnCb);
+        lv_obj_t* b = NewBtn(wave_panel_, ru ? kWaveCmds[i].label : kWaveLatin[i],
+                             98, 26, WaveBtnCb);
         lv_obj_set_user_data(b, (void*)&kWaveCmds[i]);
-        lv_obj_set_pos(b, kWaveX[i], 166);
+        lv_obj_set_pos(b, kWaveX[i], 162);
     }
-    lv_obj_t* stop = NewBtn(wave_panel_, kWaveCmds[3].label, kW - 16, 32, WaveBtnCb);
+    lv_obj_t* stop = NewBtn(wave_panel_, ru ? kWaveCmds[3].label : kWaveLatin[3],
+                            kW - 16, 32, WaveBtnCb);
     lv_obj_set_user_data(stop, (void*)&kWaveCmds[3]);
-    lv_obj_set_pos(stop, 8, 200);
+    lv_obj_set_pos(stop, 8, 194);
     lv_obj_set_style_bg_color(stop, Col(0x8A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, LV_PART_MAIN);
+
+    // восстановление после сворачивания (X): заголовок/альбом/обложка живы
+    if (!wave_title_text_.empty()) lv_label_set_text(wave_title_, wave_title_text_.c_str());
+    if (!wave_album_text_.empty()) lv_label_set_text(wave_album_, wave_album_text_.c_str());
+    if (wave_pixels_ != nullptr) {
+        lv_image_set_src(wave_cover_img_, &wave_dsc_);
+        lv_image_set_inner_align(wave_cover_img_, LV_IMAGE_ALIGN_STRETCH);
+        lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+        if (wave_cover_ph_ != nullptr)
+            lv_obj_add_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
+// Снимает панель, но состояние трека (заголовок/альбом/пиксели) НЕ трогает:
+// после сворачивания по X BuildWaveOverlay восстанавливает всё из членов.
 void LcdUI::DestroyWaveOverlay() {
     if (wave_panel_ != nullptr) {
         lv_obj_del(wave_panel_);
@@ -986,14 +1070,8 @@ void LcdUI::DestroyWaveOverlay() {
     wave_cover_img_ = nullptr;
     wave_cover_ph_ = nullptr;
     wave_title_ = nullptr;
-    // при следующем открытии заголовок и обложка ставятся заново
-    wave_title_seq_ = 0;
-    if (wave_pixels_ != nullptr) {
-        heap_caps_free(wave_pixels_);
-        wave_pixels_ = nullptr;
-    }
-    std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
-    WaveCoverCancel();
+    wave_album_ = nullptr;
+    wave_close_ = nullptr;
 }
 
 // Единственный владелец LVGL-объектов оверлея — StateTimerCb (lock уже взят).
@@ -1005,6 +1083,20 @@ void LcdUI::RefreshWave() {
     }
     if (!want) {
         DestroyWaveOverlay();
+        if (!g_wave_session.load(std::memory_order_relaxed)) {
+            // «Стоп»: сессия закрыта — забудь трек и обложку до новой «Волны»
+            wave_title_seq_ = 0;
+            wave_title_text_.clear();
+            wave_album_text_.clear();
+            if (wave_pixels_ != nullptr) {
+                heap_caps_free(wave_pixels_);
+                wave_pixels_ = nullptr;
+            }
+            std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+            wave_cover_req_ms_ = 0;
+            wave_cover_retries_ = 0;
+            WaveCoverCancel();
+        }
         return;
     }
 
@@ -1018,15 +1110,40 @@ void LcdUI::RefreshWave() {
     }
     if (!title.empty()) {
         wave_title_seq_ = seq;
+        wave_title_text_ = title;
         lv_label_set_text(wave_title_, title.c_str());
+        // новый трек — старая обложка/альбом невалидны
+        if (wave_pixels_ != nullptr) {
+            lv_image_set_src(wave_cover_img_, NULL);
+            heap_caps_free(wave_pixels_);
+            wave_pixels_ = nullptr;
+            std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+        }
+        wave_album_text_.clear();
+        lv_label_set_text(wave_album_, "");
+        lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+        if (wave_cover_ph_ != nullptr)
+            lv_obj_remove_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+        wave_cover_req_ms_ = (uint32_t)(esp_timer_get_time() / 1000);
+        wave_cover_retries_ = 0;
         WaveCoverRequest(title.c_str());
+    }
+
+    // iTunes молчит (нет трека/сбой сети) — один-два повтора запроса
+    const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if (wave_pixels_ == nullptr && wave_cover_req_ms_ != 0 && wave_cover_retries_ < 2 &&
+        now_ms - wave_cover_req_ms_ > 8000 && !wave_title_text_.empty()) {
+        ++wave_cover_retries_;
+        wave_cover_req_ms_ = now_ms;
+        WaveCoverRequest(wave_title_text_.c_str());
     }
 
     // обложка: wave_cover владеет буфером до Take, дальше — мы
     uint8_t* px = nullptr;
     size_t len = 0;
     uint32_t w = 0, h = 0, stride = 0;
-    if (WaveCoverTake(&px, &len, &w, &h, &stride)) {
+    char album[96] = {0};
+    if (WaveCoverTake(&px, &len, &w, &h, &stride, album, sizeof(album))) {
         lv_image_set_src(wave_cover_img_, NULL);   // отвязываем старый дескриптор
         if (wave_pixels_ != nullptr) heap_caps_free(wave_pixels_);
         wave_pixels_ = px;
@@ -1043,6 +1160,10 @@ void LcdUI::RefreshWave() {
         lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
         if (wave_cover_ph_ != nullptr)
             lv_obj_add_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+        if (album[0] != '\0' && wave_album_ != nullptr) {
+            wave_album_text_ = album;
+            lv_label_set_text(wave_album_, album);
+        }
     }
 }
 

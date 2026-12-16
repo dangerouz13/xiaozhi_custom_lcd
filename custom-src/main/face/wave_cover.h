@@ -19,8 +19,10 @@ void WaveCoverRequest(const char* title);
 // Забрать декодированную обложку (RGB565, буфер из-под jpeg_to_image).
 // true = данные есть; владение переходит вызывающему — освободить
 // heap_caps_free() и больше не трогать после lv_image_set_src(.., NULL).
+// album — название альбома из iTunes (collectionName, может быть ""), копируется
+// в буфер вызывающего не длиннее cap-1 символов.
 bool WaveCoverTake(uint8_t** pixels, size_t* len, uint32_t* width, uint32_t* height,
-                   uint32_t* stride);
+                   uint32_t* stride, char* album, size_t album_cap);
 
 // Отменить запросы и освободить несъеденный результат (закрытие оверлея).
 void WaveCoverCancel();

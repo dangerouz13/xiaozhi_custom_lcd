@@ -15,6 +15,7 @@
 #include <freertos/task.h>
 
 #include <cctype>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -33,6 +34,7 @@ bool g_started = false;
 uint8_t* g_px = nullptr;    // готовый пиксельный буфер (heap_caps, ждёт Take)
 size_t g_len = 0;
 uint32_t g_w = 0, g_h = 0, g_stride = 0;
+std::string g_album;        // collectionName найденного трека (для второй строки)
 
 std::string UrlEncode(const std::string& s) {
     static const char* hex = "0123456789ABCDEF";
@@ -107,6 +109,7 @@ void Process(const std::string& req, uint32_t gen) {
     const std::string want = LowerAscii(req);
     std::string hit_url;    // точное совпадение «artist - track»
     std::string first_url;  // запасной вариант: обложка первого результата
+    std::string hit_album, first_album;  // collectionName тех же элементов
     if (cJSON_IsArray(res)) {
         const int n = cJSON_GetArraySize(res);
         for (int i = 0; i < n; ++i) {
@@ -114,14 +117,21 @@ void Process(const std::string& req, uint32_t gen) {
             const cJSON* an = cJSON_GetObjectItem(it, "artistName");
             const cJSON* tn = cJSON_GetObjectItem(it, "trackName");
             const cJSON* aw = cJSON_GetObjectItem(it, "artworkUrl100");
+            const cJSON* cn = cJSON_GetObjectItem(it, "collectionName");
             if (!cJSON_IsString(aw) || aw->valuestring == nullptr) continue;
-            if (first_url.empty()) first_url = aw->valuestring;
+            if (first_url.empty()) {
+                first_url = aw->valuestring;
+                if (cJSON_IsString(cn) && cn->valuestring != nullptr)
+                    first_album = cn->valuestring;
+            }
             if (cJSON_IsString(an) && cJSON_IsString(tn) &&
                 an->valuestring != nullptr && tn->valuestring != nullptr) {
                 const std::string key =
                     LowerAscii(std::string(an->valuestring) + " - " + tn->valuestring);
                 if (key == want) {
                     hit_url = aw->valuestring;
+                    if (cJSON_IsString(cn) && cn->valuestring != nullptr)
+                        hit_album = cn->valuestring;
                     break;
                 }
             }
@@ -129,6 +139,7 @@ void Process(const std::string& req, uint32_t gen) {
     }
     cJSON_Delete(root);
 
+    std::string album = hit_url.empty() ? first_album : hit_album;
     std::string art = hit_url.empty() ? first_url : hit_url;
     static const char kSmall[] = "100x100bb";
     size_t p = art.find(kSmall);
@@ -146,8 +157,8 @@ void Process(const std::string& req, uint32_t gen) {
 
     uint8_t* px = nullptr;
     size_t len = 0, w = 0, h = 0, stride = 0;
-    // 120 px = размер окна обложки в оверлее; масштаб при декоде экономит память
-    if (jpeg_to_image_fit((const uint8_t*)jpeg.data(), jpeg.size(), 120, 120, &px, &len,
+    // 96 px = размер окна обложки в оверлее; масштаб при декоде экономит память
+    if (jpeg_to_image_fit((const uint8_t*)jpeg.data(), jpeg.size(), 96, 96, &px, &len,
                           &w, &h, &stride) != ESP_OK) {
         ESP_LOGW(TAG, "decode failed (%zu bytes)", jpeg.size());
         return;
@@ -163,6 +174,7 @@ void Process(const std::string& req, uint32_t gen) {
             g_w = (uint32_t)w;
             g_h = (uint32_t)h;
             g_stride = (uint32_t)stride;
+            g_album = album;
             keep = true;
         }
     }
@@ -206,7 +218,7 @@ void WaveCoverRequest(const char* title) {
 }
 
 bool WaveCoverTake(uint8_t** pixels, size_t* len, uint32_t* width, uint32_t* height,
-                   uint32_t* stride) {
+                   uint32_t* stride, char* album, size_t album_cap) {
     std::lock_guard<std::mutex> lk(g_lock);
     if (g_px == nullptr) return false;
     *pixels = g_px;
@@ -214,11 +226,18 @@ bool WaveCoverTake(uint8_t** pixels, size_t* len, uint32_t* width, uint32_t* hei
     *width = g_w;
     *height = g_h;
     *stride = g_stride;
+    if (album != nullptr && album_cap > 0) {
+        size_t n = g_album.size();
+        if (n > album_cap - 1) n = album_cap - 1;
+        memcpy(album, g_album.data(), n);
+        album[n] = '\0';
+    }
     g_px = nullptr;
     g_len = 0;
     g_w = 0;
     g_h = 0;
     g_stride = 0;
+    g_album.clear();
     return true;
 }
 
@@ -234,6 +253,7 @@ void WaveCoverCancel() {
         g_w = 0;
         g_h = 0;
         g_stride = 0;
+        g_album.clear();
     }
     if (stale) heap_caps_free(stale);
 }

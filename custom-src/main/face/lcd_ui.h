@@ -98,6 +98,7 @@ private:
 
     static void SkillBtnCb(lv_event_t* e);   // запуск скилла по кнопке
     static void WaveBtnCb(lv_event_t* e);    // кнопка оверлея «Волны»
+    static void WaveCloseBtnCb(lv_event_t* e);  // X: свернуть оверлей, музыка играет
 
     void BuildTaskbar(lv_obj_t* parent);
     void BuildPages(lv_obj_t* parent);
@@ -119,8 +120,9 @@ private:
     void RefreshNowPlaying();   // строка «сейчас играет» на странице глаз
 
     // оверлей «Волны» (lv_layer_top, поверх всего): обложка + заголовок +
-    // Лайк/Диз/Дальше/Стоп. Строится/снимается из StateTimerCb по флагу
-    // g_wave_wanted (его выставляют LVGL-таск и SetChatMessage-таск).
+    // альбом + Лайк/Диз/Дальше/Стоп + X. Строится/снимается из StateTimerCb по
+    // флагу g_wave_wanted. X только сворачивает (g_wave_session остаётся),
+    // новый трек в SetChatMessage раскрывает оверлей заново; «Стоп» — сброс.
     void BuildWaveOverlay();      // под LVGL-lock
     void DestroyWaveOverlay();    // под LVGL-lock
     void RefreshWave();           // из StateTimerCb: show/hide + заголовок + обложка
@@ -149,9 +151,15 @@ private:
     lv_obj_t* wave_cover_img_ = nullptr;
     lv_obj_t* wave_cover_ph_ = nullptr;  // плейсхолдер «обложка...» до первого декода
     lv_obj_t* wave_title_ = nullptr;
+    lv_obj_t* wave_album_ = nullptr;     // строка альбома (collectionName из iTunes)
+    lv_obj_t* wave_close_ = nullptr;     // X: свернуть оверлей (музыка играет)
     lv_image_dsc_t wave_dsc_ = {};       // дескриптор текущей обложки (данные — wave_pixels_)
-    uint8_t* wave_pixels_ = nullptr;     // пиксели обложки (heap_caps_free при замене/снятии)
+    uint8_t* wave_pixels_ = nullptr;     // пиксели обложки (heap_caps_free при смене трека/стопе)
     uint32_t wave_title_seq_ = 0;        // последний показанный номер заголовка
+    std::string wave_title_text_;        // заголовок/альбом живые — переживи пересборку
+    std::string wave_album_text_;
+    uint32_t wave_cover_req_ms_ = 0;     // когда запрошен обложка (для ретрая)
+    int wave_cover_retries_ = 0;         // повторы запроса на текущий трек
 
     // страница радио (компактная: что играет / кнопки / громкость)
     lv_obj_t* btn_radio_play_ = nullptr;
