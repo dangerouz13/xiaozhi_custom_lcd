@@ -1030,8 +1030,14 @@ void LcdUI::RefreshWave() {
         lv_image_set_src(wave_cover_img_, NULL);   // отвязываем старый дескриптор
         if (wave_pixels_ != nullptr) heap_caps_free(wave_pixels_);
         wave_pixels_ = px;
-        lv_draw_buf_init(&wave_dsc_, w, h, LV_COLOR_FORMAT_RGB565, stride, px,
-                         (uint32_t)len);
+        // LVGL 9.5: lv_image_dsc_t != lv_draw_buf_t, поля заполняем напрямую
+        std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+        wave_dsc_.header.w = (uint16_t)w;
+        wave_dsc_.header.h = (uint16_t)h;
+        wave_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
+        wave_dsc_.header.stride = (uint16_t)stride;
+        wave_dsc_.data = px;
+        wave_dsc_.data_size = (uint32_t)len;
         lv_image_set_src(wave_cover_img_, &wave_dsc_);
         lv_image_set_inner_align(wave_cover_img_, LV_IMAGE_ALIGN_STRETCH);
         lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
