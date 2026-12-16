@@ -13,7 +13,7 @@ KEY_LINES = {
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
     "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn", "RefreshNowPlaying", "LcdUiPushNowPlaying", "LcdUiGetNowPlaying"],
     "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost", "/api/brightness", "ApiBrightnessSet", "FaceWebBrightnessApply", "/api/ui/city/add", "/api/ui/city/del", "/api/ui/city/current"],
-    "main/face/weather.cc": ["AddCity", "DeleteCity", "kMaxCities", "SaveCitiesLocked"],
+    "main/face/weather.cc": ["AddCity", "DeleteCity", "kMaxCities", "SaveCitiesLocked", "HttpGetOnce", "dns %s -> %s"],
     "main/face/weather.h": ["std::vector<std::string> GetCities()", "kMaxCities"],
     "main/face/skill_launcher.cc": ["WakeWordInvoke"],
 }

@@ -15,6 +15,9 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <netdb.h>
+#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <board.h>
 #include <wifi_manager.h>
 #include "settings.h"
@@ -43,7 +46,27 @@ std::string UrlEncode(const std::string& s) {
     return out;
 }
 
-bool HttpGetString(const std::string& url, std::string& out) {
+void LogHostIp(const std::string& url) {
+    size_t b = url.find("://");
+    b = (b == std::string::npos) ? 0 : b + 3;
+    size_t e = url.find('/', b);
+    std::string host = url.substr(b, e == std::string::npos ? std::string::npos : e - b);
+    struct addrinfo hints = {};
+    struct addrinfo* res = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host.c_str(), nullptr, &hints, &res) == 0 && res) {
+        char ip[32] = "?";
+        const auto* sa = reinterpret_cast<const struct sockaddr_in*>(res->ai_addr);
+        inet_ntop(AF_INET, &sa->sin_addr, ip, sizeof(ip));
+        ESP_LOGW(TAG, "dns %s -> %s", host.c_str(), ip);
+        freeaddrinfo(res);
+    } else {
+        ESP_LOGW(TAG, "dns %s -> FAIL", host.c_str());
+    }
+}
+
+bool HttpGetOnce(const std::string& url, std::string& out) {
     auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
     if (!http) return false;
     http->SetTimeout(15000);
@@ -52,6 +75,7 @@ bool HttpGetString(const std::string& url, std::string& out) {
     auto opened = http->Open("GET", url);
     if (!opened) {
         ESP_LOGW(TAG, "open failed: %s", opened.error().ToString().c_str());
+        LogHostIp(url);
         http->Close();
         return false;
     }
@@ -69,6 +93,19 @@ bool HttpGetString(const std::string& url, std::string& out) {
     }
     http->Close();
     return !out.empty();
+}
+
+bool HttpGetString(const std::string& url, std::string& out) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt > 0) {
+            vTaskDelay(pdMS_TO_TICKS(attempt == 1 ? 2000 : 6000));
+            out.clear();
+            ESP_LOGW(TAG, "retry %d: %s", attempt, url.c_str());
+        }
+        if (HttpGetOnce(url, out)) return true;
+    }
+    out.clear();
+    return false;
 }
 
 }  // namespace
