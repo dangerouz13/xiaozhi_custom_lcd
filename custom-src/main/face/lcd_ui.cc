@@ -16,6 +16,7 @@
 #include <wifi_manager.h>
 #include <board.h>
 #include "settings.h"
+#include "audio_codec.h"   // SetOutputVolume — кнопки ±громкости в оверлее «Волны»
 // Шрифт темы сток-ui (LvglTheme): базовый subset + common cbin из assets +
 // динамические глифы из серверных payload'ов. Штатный дефолтный lv_font у
 // наших label кириллицы/иероглифов не имеет — рисуем шрифтом темы.
@@ -985,36 +986,41 @@ void LcdUI::BuildSkillPage(lv_obj_t* tile) {
 }
 
 // ---------------- оверлей «Волны» ----------------
-// Полноэкранная модалка на lv_layer_top(): обложка, заголовок трека и четыре
-// серверные фразы навыка «волна». ВАЖНО: любая кнопка уходит на сервер как
-// «распознанная» речь (wake-word detect), а сервер на неё сбрасывает текущую
-// озвучку (client_abort) — волна останавливается, но скилл выполняется:
-// лайк/диз/пропуск играются, следующая волна продолжается новым треком.
-// Фразы точно совпадают с роутингом fast_skills_bridge (проверено на сервере).
-struct WaveCmd {
-    const char* label;
-    const char* phrase;
-};
+// Полноэкранная модалка на lv_layer_top(): обложка, заголовок трека, две
+// кнопки громкости (±10% локально, codec out) и красная «СТОП». ВАЖНО: СТОП
+// уходит на сервер как «распознанная» речь (wake-word detect) с фразой
+// «стоп волна» — сервер прерывает текущую озвучку (client_abort) и закрывает
+// скилл. Громкость НЕ ходит на сервер: это выход ES8311, локальный регулятор
+// NVS ui.vol / слайдер /api/volume на веб-странице. Совпадает по semantics.
+static void WaveVolumeStep(int delta) {
+    Settings s("ui", true);
+    int v = (int)s.GetInt("vol", 70) + delta;
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    if (auto* codec = Board::GetInstance().GetAudioCodec()) codec->SetOutputVolume(v);
+    s.SetInt("vol", v);
+}
 
-static const WaveCmd kWaveCmds[] = {
-    {"Лайк",   "мне нравится"},
-    {"Диз",    "не нравится"},
-    {"Дальше", "пропусти"},
-    {"Стоп",   "стоп волна"},
-};
-
-void LcdUI::WaveBtnCb(lv_event_t* e) {
-    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    if (!btn) return;
+void LcdUI::WaveVolDownCb(lv_event_t* e) {
+    (void)e;
     LcdUiTouchMark();
-    auto* def = static_cast<const WaveCmd*>(lv_obj_get_user_data(btn));
-    if (!def) return;
-    XiaozhiSendSkillText(def->phrase);
-    // «Стоп» закрывает сессию через флаг: удалять панель из её же колбэка нельзя
-    if (def == &kWaveCmds[3]) {
-        g_wave_session.store(false);
-        g_wave_wanted.store(false);
-    }
+    WaveVolumeStep(-10);
+}
+
+void LcdUI::WaveVolUpCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    WaveVolumeStep(+10);
+}
+
+void LcdUI::WaveStopBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    XiaozhiSendSkillText("стоп волна");
+    // Панель закрываем не из её же колбэка, а через флаг (StateTimerCb увидит
+    // wanted=false и удалит panel в следующем тике).
+    g_wave_session.store(false);
+    g_wave_wanted.store(false);
 }
 
 // X — только свернуть оверлей: волна продолжает играть, новый трек откроет заново
@@ -1071,17 +1077,14 @@ void LcdUI::BuildWaveOverlay() {
     lv_label_set_long_mode(wave_album_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(wave_album_, LV_TEXT_ALIGN_CENTER, 0);
 
-    static const char* kWaveLatin[4] = {"LIKE", "DIS", "NEXT", "STOP"};
-    static const int kWaveX[3] = {6, 111, 216};
-    for (int i = 0; i < 3; ++i) {
-        lv_obj_t* b = NewBtn(wave_panel_, ru ? kWaveCmds[i].label : kWaveLatin[i],
-                             98, 26, WaveBtnCb);
-        lv_obj_set_user_data(b, (void*)&kWaveCmds[i]);
-        lv_obj_set_pos(b, kWaveX[i], 162);
-    }
-    lv_obj_t* stop = NewBtn(wave_panel_, ru ? kWaveCmds[3].label : kWaveLatin[3],
-                            kW - 16, 32, WaveBtnCb);
-    lv_obj_set_user_data(stop, (void*)&kWaveCmds[3]);
+    // Регулировка громкости — ASCII-символы (читается любым шрифтом, включая
+    // LVGL-дефолтный в top_layer до прихода темы). Кнопки симметричные: [−][+].
+    lv_obj_t* v_down = NewBtn(wave_panel_, "-", (kW - 20) / 2, 26, WaveVolDownCb);
+    lv_obj_set_pos(v_down, 6, 162);
+    lv_obj_t* v_up = NewBtn(wave_panel_, "+", (kW - 20) / 2, 26, WaveVolUpCb);
+    lv_obj_set_pos(v_up, 6 + (kW - 20) / 2 + 8, 162);
+    lv_obj_t* stop = NewBtn(wave_panel_, ru ? "Стоп" : "STOP",
+                            kW - 16, 32, WaveStopBtnCb);
     lv_obj_set_pos(stop, 8, 194);
     lv_obj_set_style_bg_color(stop, Col(0x8A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, LV_PART_MAIN);

@@ -97,8 +97,10 @@ private:
     static void MusicPosCb(lv_event_t* e);
 
     static void SkillBtnCb(lv_event_t* e);   // запуск скилла по кнопке
-    static void WaveBtnCb(lv_event_t* e);    // кнопка оверлея «Волны»
+    static void WaveStopBtnCb(lv_event_t* e);   // СТОП: закрыть сессию + фраза серверу
     static void WaveCloseBtnCb(lv_event_t* e);  // X: свернуть оверлей, музыка играет
+    static void WaveVolDownCb(lv_event_t* e);    // −10% системной громкости (codec out)
+    static void WaveVolUpCb(lv_event_t* e);      // +10% системной громкости (codec out)
 
     void BuildTaskbar(lv_obj_t* parent);
     void BuildPages(lv_obj_t* parent);
