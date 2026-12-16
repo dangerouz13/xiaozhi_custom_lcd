@@ -149,7 +149,8 @@ bool UiHasCyrillic() {
     const lv_font_t* f = UiTextFont();
     if (f == nullptr) return false;
     lv_font_glyph_dsc_t d = {};
-    return lv_font_get_glyph_dsc(f, 0x041B, &d, 0) && !d.is_placeholder;
+    // LVGL 9: (font, dsc_out, letter, letter_next)
+    return lv_font_get_glyph_dsc(f, &d, 0x041B, 0) && !d.is_placeholder;
 }
 
 lv_obj_t* NewLabel(lv_obj_t* parent, const char* text, uint32_t color) {
