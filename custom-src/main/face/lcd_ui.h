@@ -103,6 +103,7 @@ private:
     static void WaveVolUpCb(lv_event_t* e);      // +10% системной громкости (codec out)
     static void WaveLikeBtnCb(lv_event_t* e);    // Лайк: добавить текущий трек в нравится
     static void WaveSkipBtnCb(lv_event_t* e);    // След.: пропустить текущий трек
+    static void WaveDislikeBtnCb(lv_event_t* e); // Диз: убрать текущий трек из нравится
 
     void BuildTaskbar(lv_obj_t* parent);
     void BuildPages(lv_obj_t* parent);

@@ -1048,6 +1048,12 @@ void LcdUI::WaveSkipBtnCb(lv_event_t* e) {
     XiaozhiSendSkillText("пропусти");
 }
 
+void LcdUI::WaveDislikeBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    XiaozhiSendSkillText("не нравится");
+}
+
 void LcdUI::BuildWaveOverlay() {
     wave_panel_ = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(wave_panel_);
@@ -1107,11 +1113,13 @@ void LcdUI::BuildWaveOverlay() {
     lv_obj_set_style_bg_color(stop, Col(0x8A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, LV_PART_MAIN);
 
-    // Лайк / Следующий — управление текущим треком волны
+    // Лайк / Диз / Дальше — управление текущим треком волны
     lv_obj_t* like = NewBtn(wave_panel_, ru ? "Лайк" : "LIKE", 52, 32, WaveLikeBtnCb);
     lv_obj_set_pos(like, 8, 234);
-    lv_obj_t* skip = NewBtn(wave_panel_, ru ? "След." : "SKIP", 52, 32, WaveSkipBtnCb);
-    lv_obj_set_pos(skip, 8 + 52 + 8, 234);
+    lv_obj_t* dislike = NewBtn(wave_panel_, ru ? "Диз" : "DIS", 52, 32, WaveDislikeBtnCb);
+    lv_obj_set_pos(dislike, 68, 234);
+    lv_obj_t* skip = NewBtn(wave_panel_, ru ? "Дальше" : "NEXT", 68, 32, WaveSkipBtnCb);
+    lv_obj_set_pos(skip, 128, 234);
 
     // восстановление после сворачивания (X): заголовок/альбом/обложка живы
     if (!wave_title_text_.empty()) lv_label_set_text(wave_title_, wave_title_text_.c_str());
