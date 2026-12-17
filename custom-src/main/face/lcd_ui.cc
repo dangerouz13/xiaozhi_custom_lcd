@@ -1079,47 +1079,54 @@ void LcdUI::BuildWaveOverlay() {
     wave_close_ = NewBtn(wave_panel_, "X", 28, 24, WaveCloseBtnCb);
     lv_obj_set_pos(wave_close_, kW - 34, 2);
 
-    // обложка 96x96 по центру сверху; до декода — плейсхолдер
+    // Обложка 96x96 по центру сверху; до декода — плейсхолдер.
+    // ВАЖНО: экран 320x240, а шрифт платы (noto_sans 20) ~26 px на строку,
+    // поэтому вся раскладка оверлея обязана умещаться в 240 px: ранее строка
+    // кнопок с y=234 (высота 32) уходила за экран и обрезалась wave_panel_.
     wave_cover_ph_ = NewLabel(wave_panel_, ru ? "обложка..." : "cover...", 0x6B7488);
     lv_obj_set_size(wave_cover_ph_, 96, 96);
-    lv_obj_set_pos(wave_cover_ph_, (kW - 96) / 2, 8);
+    lv_obj_set_pos(wave_cover_ph_, (kW - 96) / 2, 2);
     lv_obj_set_style_text_align(wave_cover_ph_, LV_TEXT_ALIGN_CENTER, 0);
     wave_cover_img_ = lv_image_create(wave_panel_);
     lv_obj_set_size(wave_cover_img_, 96, 96);
-    lv_obj_set_pos(wave_cover_img_, (kW - 96) / 2, 8);
+    lv_obj_set_pos(wave_cover_img_, (kW - 96) / 2, 2);
     lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
 
     wave_title_ = NewLabel(wave_panel_, ru ? "Ожидаем трек..." : "Waiting track...", 0xDCE6F5);
     lv_obj_set_width(wave_title_, kW - 16);
-    lv_obj_set_pos(wave_title_, 8, 106);
+    lv_obj_set_pos(wave_title_, 8, 100);
     lv_label_set_long_mode(wave_title_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(wave_title_, LV_TEXT_ALIGN_CENTER, 0);
 
     wave_album_ = NewLabel(wave_panel_, "", 0x8A94A8);
     lv_obj_set_width(wave_album_, kW - 16);
-    lv_obj_set_pos(wave_album_, 8, 132);
+    lv_obj_set_pos(wave_album_, 8, 126);
     lv_label_set_long_mode(wave_album_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(wave_album_, LV_TEXT_ALIGN_CENTER, 0);
 
     // Регулировка громкости — ASCII-символы (читается любым шрифтом, включая
     // LVGL-дефолтный в top_layer до прихода темы). Кнопки симметричные: [−][+].
     lv_obj_t* v_down = NewBtn(wave_panel_, "-", (kW - 20) / 2, 26, WaveVolDownCb);
-    lv_obj_set_pos(v_down, 6, 162);
+    lv_obj_set_pos(v_down, 6, 152);
     lv_obj_t* v_up = NewBtn(wave_panel_, "+", (kW - 20) / 2, 26, WaveVolUpCb);
-    lv_obj_set_pos(v_up, 6 + (kW - 20) / 2 + 8, 162);
-    lv_obj_t* stop = NewBtn(wave_panel_, ru ? "Стоп" : "STOP",
-                            kW - 16, 32, WaveStopBtnCb);
-    lv_obj_set_pos(stop, 8, 194);
+    lv_obj_set_pos(v_up, 6 + (kW - 20) / 2 + 8, 152);
+
+    // Нижний ряд: Стоп / Лайк / Диз / Дальше. Все четыре кнопки в одну строку
+    // (y=190..226), чтобы не выйти за 240 px по высоте.
+    lv_obj_t* stop = NewBtn(wave_panel_, ru ? "Стоп" : "STOP", 68, 36, WaveStopBtnCb);
+    lv_obj_set_pos(stop, 8, 190);
     lv_obj_set_style_bg_color(stop, Col(0x8A2A2A), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(stop, LV_OPA_COVER, LV_PART_MAIN);
-
-    // Лайк / Диз / Дальше — управление текущим треком волны
-    lv_obj_t* like = NewBtn(wave_panel_, ru ? "Лайк" : "LIKE", 52, 32, WaveLikeBtnCb);
-    lv_obj_set_pos(like, 8, 234);
-    lv_obj_t* dislike = NewBtn(wave_panel_, ru ? "Диз" : "DIS", 52, 32, WaveDislikeBtnCb);
-    lv_obj_set_pos(dislike, 68, 234);
-    lv_obj_t* skip = NewBtn(wave_panel_, ru ? "Дальше" : "NEXT", 68, 32, WaveSkipBtnCb);
-    lv_obj_set_pos(skip, 128, 234);
+    lv_obj_set_style_pad_hor(stop, 4, 0);
+    lv_obj_t* like = NewBtn(wave_panel_, ru ? "Лайк" : "LIKE", 68, 36, WaveLikeBtnCb);
+    lv_obj_set_pos(like, 82, 190);
+    lv_obj_set_style_pad_hor(like, 4, 0);
+    lv_obj_t* dislike = NewBtn(wave_panel_, ru ? "Диз" : "DIS", 68, 36, WaveDislikeBtnCb);
+    lv_obj_set_pos(dislike, 156, 190);
+    lv_obj_set_style_pad_hor(dislike, 4, 0);
+    lv_obj_t* skip = NewBtn(wave_panel_, ru ? "Дальше" : "NEXT", 82, 36, WaveSkipBtnCb);
+    lv_obj_set_pos(skip, 230, 190);
+    lv_obj_set_style_pad_hor(skip, 4, 0);
 
     // восстановление после сворачивания (X): заголовок/альбом/обложка живы
     if (!wave_title_text_.empty()) lv_label_set_text(wave_title_, wave_title_text_.c_str());
