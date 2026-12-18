@@ -90,16 +90,34 @@ APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
 def patch_application(root, make_backup):
     """Вставляет SendSkillText в апстрим main/application.h/.cc. Идемпотентно."""
     targets = [
-        (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True),
-        (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False),
+        (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True,
+         b"void SendSkillText(const std::string& text);"),
+        (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False,
+         b"skill text sent (fresh session)"),
     ]
-    for path, anchor, block, after in targets:
+    for path, anchor, block, after, v2_marker in targets:
         if not os.path.isfile(path):
             print(f"Не найден {path} — это точно корень xiaozhi-esp32?")
             return False
         with open(path, "rb") as fh:
             data = fh.read()
+        if v2_marker in data:
+            print(f"Уже пропатчен: {os.path.basename(path)} (v2)")
+            continue
         if b"SendSkillText" in data:
+            # Старый патч (v1/6517132): вырезаем устаревший блок и ставим v2.
+            if not after:
+                start = data.find(b"void Application::SendSkillText")
+                end = data.find(anchor, start)
+                if start >= 0 and end > start:
+                    eol = b"\r\n" if b"\r\n" in data else b"\n"
+                    data = data[:start] + block.replace(b"\n", eol) + data[end:]
+                    with open(path, "wb") as fh:
+                        fh.write(data)
+                    print(f"Обновлён устаревший патч: {os.path.basename(path)} (v2)")
+                    continue
+                print(f"Устаревший SendSkillText не удалось вырезать из {path} — откатите main/application.cc из .orig или git checkout")
+                return False
             print(f"Уже пропатчен: {os.path.basename(path)}")
             continue
         if anchor not in data:
