@@ -11,3 +11,5 @@ managed_components/
 dist/
 .venv/
 AGENTS.md
+opencode.json
+*opencode.json
