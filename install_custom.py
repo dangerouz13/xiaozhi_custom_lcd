@@ -38,7 +38,7 @@ APP_H_DECL = """
     void SendSkillText(const std::string& text);""".encode("utf-8")
 APP_CC_ANCHOR = b"void Application::WakeWordInvoke(const std::string& wake_word) {"
 APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
-    // SendSkillText: playback session v2 (idle -> speaking, no microphone)
+    // SendSkillText: playback session v3 (reuse open channel, no mic)
     if (text.empty()) {
         return;
     }
@@ -59,9 +59,21 @@ APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
             protocol_->SendWakeWordDetected(text);
             ESP_LOGI(TAG, "skill text sent (in-session): %s", text.c_str());
         } else if (state == kDeviceStateIdle) {
-            // Fresh playback session WITHOUT microphone/listening:
-            // hello -> listen/detect, then stay in Speaking so TTS/music audio
-            // from the server is rendered and no mic/listen mode is entered.
+            // Fresh playback session WITHOUT microphone/listening.
+            // If the previous WS session is still open, REUSE it: replacing it
+            // closes the old socket asynchronously and its OnAudioChannelClosed
+            // callback (application.cc) schedules SetDeviceState(Idle), which
+            // silently drops the fresh Speaking state and discards incoming
+            // audio packets (only Speaking feeds the decode queue).
+            if (protocol_->IsAudioChannelOpened()) {
+                listening_mode_ = kListeningModeManualStop;
+                if (!SetDeviceState(kDeviceStateSpeaking)) {
+                    return;
+                }
+                protocol_->SendWakeWordDetected(text);
+                ESP_LOGI(TAG, "skill text sent (fresh session, reused channel): %s", text.c_str());
+                return;
+            }
             if (!SetDeviceState(kDeviceStateConnecting)) {
                 return;
             }
@@ -95,7 +107,7 @@ def patch_application(root, make_backup):
         (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True,
          b"void SendSkillText(const std::string& text);"),
         (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False,
-         b"SendSkillText: playback session v2 (idle -> speaking, no microphone)"),
+         b"SendSkillText: playback session v3 (reuse open channel, no mic)"),
     ]
     for path, anchor, block, after, v2_marker in targets:
         if not os.path.isfile(path):
