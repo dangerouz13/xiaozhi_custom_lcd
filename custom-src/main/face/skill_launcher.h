@@ -12,15 +12,14 @@
 //   {"type":"listen","state":"detect","text":"<фраза>"}
 // которое шлёт Protocol::SendWakeWordDetected(text).
 //
-// На сервере ветка detect->скиллы уже в server/textHandler/listenMessageHandler.py
-// (слита с апстримом; патч-обёртка patch_skill_button.py более не нужна):
-// если в detect-сообщении есть текст, он гонится через
-// try_handle_fast_skill_sync(conn, text) до пробуждения ассистента.
+// На сервере нужен патч server/patch_skill_button.py: базовый обработчик
+// listen на state=="detect" будит ассистента, но не гоняет text в скиллы.
+// Патч добавляет в listenMessageHandler ветку: если в detect-сообщении есть
+// текст, прогнать его через try_handle_fast_skill_sync(conn, text).
 //
 // Single point of truth для транспорта — XiaozhiSendSkillText() в .cc:
-// транспорт — Application::SendSkillText() (добавляется install_custom.py
-// поверх апстрима v2.6.0; detect-only без прерывания проигрывания).
-// Если в будущей ревизии API переедет — править якоря в install_custom.py.
+// транспорт — публичный Application::WakeWordInvoke() (проверено на v2.6.0).
+// Если в будущей ревизии API переедет — править одну строку там.
 
 #include <string>
 

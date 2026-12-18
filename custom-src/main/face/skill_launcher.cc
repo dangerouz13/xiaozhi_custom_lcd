@@ -7,28 +7,26 @@
 
 #define TAG "SkillLauncher"
 
-// Единственное место, где фразу отправляем на сервер. Транспорт —
-// Application::SendSkillText() (метод добавляет install_custom.py поверх
-// апстрима v2.6.0): при открытом аудиоканале шлёт только
-// Protocol::SendWakeWordDetected() -> {"type":"listen","state":"detect",
-// "text":"<фраза>"} без смены состояния и без прерывания проигрывания.
-// Штатный WakeWordInvoke() при Speaking лишь прерывает речь
-// (AbortSpeaking -> серверный client_abort) и фразу НЕ отправляет — для
-// кнопок во время игры скилла он непригоден. При закрытом канале
-// SendSkillText откатывается к WakeWordInvoke() (обычный будиль сессии).
-// Исключения в прошивке выключены (-fno-exceptions) — try/catch запрещён.
+// Единственное место, где фразу отправляем на сервер. Штатный канал
+// xiaozhi-esp32 — wake-word detect: WakeWordInvoke() — публичный вход
+// (через него будится ассистент при распознавании wake-word), потокобезопасный,
+// event-based. Внутри он приходит к Protocol::SendWakeWordDetected(), который
+// шлёт {"type":"listen","state":"detect","text":"<фраза>"}.
+// Проверено по публичному main/application.h v2.6.0: GetProtocol() у
+// Application НЕ существует — не использовать. Исключения в прошивке
+// выключены (-fno-exceptions) — try/catch здесь запрещён.
 bool XiaozhiSendSkillText(const char* text) {
     if (text == nullptr || text[0] == '\0') return false;
-    Application::GetInstance().SendSkillText(std::string(text));
+    Application::GetInstance().WakeWordInvoke(std::string(text));
     ESP_LOGI(TAG, "skill text sent: %s", text);
     return true;
 }
 
 void SkillLauncher::Launch(const SkillDef& skill) {
     ESP_LOGI(TAG, "launch skill '%s' -> '%s'", skill.label, skill.phrase);
-    // SendSkillText сам маршалит на главный цикл через Schedule (как
-    // ToggleChatState, который штатно вызывается из LVGL-колбэков тапов),
-    // поэтому колбэк кнопки может звать его напрямую из потока LVGL.
+    // WakeWordInvoke сам маршалит на главный цикл (как ToggleChatState,
+    // который штатно вызывается из LVGL-колбэков тапов), поэтому колбэк
+    // кнопки может звать его напрямую из потока LVGL.
     XiaozhiSendSkillText(skill.phrase);
 }
 
