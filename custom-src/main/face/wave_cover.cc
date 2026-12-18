@@ -90,6 +90,53 @@ bool HttpGet(const std::string& url, std::string& out, size_t cap) {
     return !out.empty();
 }
 
+// Запасной источник обложки, когда iTunes ничего не нашёл/не ответил:
+// Deezer search API (без ключа): data[].album.cover_big|cover_medium.
+bool FindCoverDeezer(const std::string& req, std::string& art, std::string& album) {
+    std::string body;
+    std::string url = "https://api.deezer.com/search?q=" + UrlEncode(req) + "&limit=10";
+    if (!HttpGet(url, body, kMaxJson)) return false;
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!root) return false;
+    const cJSON* data = cJSON_GetObjectItem(root, "data");
+    const std::string want = LowerAscii(req);
+    std::string hit_url, first_url, hit_album, first_album;
+    if (cJSON_IsArray(data)) {
+        const int n = cJSON_GetArraySize(data);
+        for (int i = 0; i < n; ++i) {
+            const cJSON* it = cJSON_GetArrayItem(data, i);
+            const cJSON* ar = cJSON_GetObjectItem(it, "artist");
+            const cJSON* tn = cJSON_GetObjectItem(it, "title");
+            const cJSON* al = cJSON_GetObjectItem(it, "album");
+            const cJSON* ar_name = cJSON_IsObject(ar) ? cJSON_GetObjectItem(ar, "name") : nullptr;
+            const cJSON* cover = cJSON_IsObject(al) ? cJSON_GetObjectItem(al, "cover_big") : nullptr;
+            if (!cJSON_IsString(cover) || cover->valuestring == nullptr || !cover->valuestring[0]) {
+                cover = cJSON_IsObject(al) ? cJSON_GetObjectItem(al, "cover_medium") : nullptr;
+            }
+            if (!cJSON_IsString(cover) || cover->valuestring == nullptr || !cover->valuestring[0]) continue;
+            const cJSON* al_title = cJSON_IsObject(al) ? cJSON_GetObjectItem(al, "title") : nullptr;
+            const bool has_album = cJSON_IsString(al_title) && al_title->valuestring != nullptr;
+            if (first_url.empty()) {
+                first_url = cover->valuestring;
+                if (has_album) first_album = al_title->valuestring;
+            }
+            if (cJSON_IsString(ar_name) && ar_name->valuestring && cJSON_IsString(tn) && tn->valuestring) {
+                const std::string key =
+                    LowerAscii(std::string(ar_name->valuestring) + " - " + tn->valuestring);
+                if (key == want) {
+                    hit_url = cover->valuestring;
+                    if (has_album) hit_album = al_title->valuestring;
+                    break;
+                }
+            }
+        }
+    }
+    cJSON_Delete(root);
+    art = hit_url.empty() ? first_url : hit_url;
+    album = hit_url.empty() ? first_album : hit_album;
+    return !art.empty();
+}
+
 // Один цикл: поиск -> выбор обложки -> скачивание -> декод -> слот.
 // gen — поколение запроса; результат пишется в слот, только если за время
 // сетевых запросов заголовок не сменился.
@@ -99,55 +146,64 @@ void Process(const std::string& req, uint32_t gen) {
     std::string body;
     std::string url = "https://itunes.apple.com/search?term=" + UrlEncode(req) +
                       "&entity=song&limit=10&country=RU";
-    if (!HttpGet(url, body, kMaxJson)) {
-        ESP_LOGW(TAG, "search http failed");
-        return;
-    }
-    cJSON* root = cJSON_Parse(body.c_str());
-    if (!root) return;
-    const cJSON* res = cJSON_GetObjectItem(root, "results");
-    const std::string want = LowerAscii(req);
-    std::string hit_url;    // точное совпадение «artist - track»
-    std::string first_url;  // запасной вариант: обложка первого результата
-    std::string hit_album, first_album;  // collectionName тех же элементов
-    if (cJSON_IsArray(res)) {
-        const int n = cJSON_GetArraySize(res);
-        for (int i = 0; i < n; ++i) {
-            const cJSON* it = cJSON_GetArrayItem(res, i);
-            const cJSON* an = cJSON_GetObjectItem(it, "artistName");
-            const cJSON* tn = cJSON_GetObjectItem(it, "trackName");
-            const cJSON* aw = cJSON_GetObjectItem(it, "artworkUrl100");
-            const cJSON* cn = cJSON_GetObjectItem(it, "collectionName");
-            if (!cJSON_IsString(aw) || aw->valuestring == nullptr) continue;
-            if (first_url.empty()) {
-                first_url = aw->valuestring;
-                if (cJSON_IsString(cn) && cn->valuestring != nullptr)
-                    first_album = cn->valuestring;
-            }
-            if (cJSON_IsString(an) && cJSON_IsString(tn) &&
-                an->valuestring != nullptr && tn->valuestring != nullptr) {
-                const std::string key =
-                    LowerAscii(std::string(an->valuestring) + " - " + tn->valuestring);
-                if (key == want) {
-                    hit_url = aw->valuestring;
-                    if (cJSON_IsString(cn) && cn->valuestring != nullptr)
-                        hit_album = cn->valuestring;
-                    break;
+    std::string art, album;
+    if (HttpGet(url, body, kMaxJson)) {
+        cJSON* root = cJSON_Parse(body.c_str());
+        if (root) {
+            const cJSON* res = cJSON_GetObjectItem(root, "results");
+            const std::string want = LowerAscii(req);
+            std::string hit_url;    // точное совпадение «artist - track»
+            std::string first_url;  // запасной вариант: обложка первого результата
+            std::string hit_album, first_album;  // collectionName тех же элементов
+            if (cJSON_IsArray(res)) {
+                const int n = cJSON_GetArraySize(res);
+                for (int i = 0; i < n; ++i) {
+                    const cJSON* it = cJSON_GetArrayItem(res, i);
+                    const cJSON* an = cJSON_GetObjectItem(it, "artistName");
+                    const cJSON* tn = cJSON_GetObjectItem(it, "trackName");
+                    const cJSON* aw = cJSON_GetObjectItem(it, "artworkUrl100");
+                    const cJSON* cn = cJSON_GetObjectItem(it, "collectionName");
+                    if (!cJSON_IsString(aw) || aw->valuestring == nullptr) continue;
+                    if (first_url.empty()) {
+                        first_url = aw->valuestring;
+                        if (cJSON_IsString(cn) && cn->valuestring != nullptr)
+                            first_album = cn->valuestring;
+                    }
+                    if (cJSON_IsString(an) && cJSON_IsString(tn) &&
+                        an->valuestring != nullptr && tn->valuestring != nullptr) {
+                        const std::string key =
+                            LowerAscii(std::string(an->valuestring) + " - " + tn->valuestring);
+                        if (key == want) {
+                            hit_url = aw->valuestring;
+                            if (cJSON_IsString(cn) && cn->valuestring != nullptr)
+                                hit_album = cn->valuestring;
+                            break;
+                        }
+                    }
                 }
             }
+            cJSON_Delete(root);
+            album = hit_url.empty() ? first_album : hit_album;
+            art = hit_url.empty() ? first_url : hit_url;
+        }
+    } else {
+        ESP_LOGW(TAG, "itunes search http failed, trying deezer");
+    }
+    if (art.empty()) {
+        if (FindCoverDeezer(req, art, album)) {
+            ESP_LOGI(TAG, "cover fallback: deezer ('%s')", req.c_str());
         }
     }
-    cJSON_Delete(root);
-
-    std::string album = hit_url.empty() ? first_album : hit_album;
-    std::string art = hit_url.empty() ? first_url : hit_url;
-    static const char kSmall[] = "100x100bb";
-    size_t p = art.find(kSmall);
-    if (p == std::string::npos) {
+    if (art.empty()) {
         ESP_LOGW(TAG, "no artwork for '%s'", req.c_str());
         return;
     }
-    art.replace(p, sizeof(kSmall) - 1, "400x400bb");
+    // iTunes artworkUrl100 -> 400x400bb; ссылки Deezer уже нужного размера.
+    static const char kSmall[] = "100x100bb";
+    size_t p = art.find(kSmall);
+    if (p != std::string::npos) {
+        art.replace(p, sizeof(kSmall) - 1, "400x400bb");
+    }
 
     std::string jpeg;
     if (!HttpGet(art, jpeg, kMaxImage)) {
