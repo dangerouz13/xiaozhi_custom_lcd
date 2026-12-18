@@ -38,6 +38,7 @@ APP_H_DECL = """
     void SendSkillText(const std::string& text);""".encode("utf-8")
 APP_CC_ANCHOR = b"void Application::WakeWordInvoke(const std::string& wake_word) {"
 APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
+    // SendSkillText: playback session (speaking, no microphone)
     if (text.empty()) {
         return;
     }
@@ -58,25 +59,23 @@ APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
             protocol_->SendWakeWordDetected(text);
             ESP_LOGI(TAG, "skill text sent (in-session): %s", text.c_str());
         } else if (state == kDeviceStateIdle) {
-            // Fresh session WITHOUT the microphone and WITHOUT listen/start
-            // (the hello -> listen/detect pattern the server handles).
+            // Fresh playback session WITHOUT microphone/listening:
+            // hello -> listen/detect, then stay in Speaking so TTS/music audio
+            // from the server is rendered and no mic/listen mode is entered.
             if (!SetDeviceState(kDeviceStateConnecting)) {
                 return;
             }
-            // OpenAudioChannel() always creates a brand-new websocket
-            // (websocket_protocol.cc:91), so a stale half-open socket is never
-            // reused; calling CloseAudioChannel() first is not needed.
             if (!protocol_->OpenAudioChannel()) {
                 SetDeviceState(kDeviceStateIdle);
                 display->SetChatMessage("system", "нет связи с сервером");
                 ESP_LOGE(TAG, "SendSkillText: open audio channel failed");
                 return;
             }
-            // The response tts stop lands in Idle, not in "listening": manual
-            // stop overrides the auto-stop default for this whole session.
+            // Manual stop: when the skill finishes its tts stop lands in Idle,
+            // not in Listening ("Слушаю"). Wave/music keep Speaking until stop.
             listening_mode_ = kListeningModeManualStop;
             protocol_->SendWakeWordDetected(text);
-            SetDeviceState(kDeviceStateIdle);
+            SetDeviceState(kDeviceStateSpeaking);
             ESP_LOGI(TAG, "skill text sent (fresh session): %s", text.c_str());
         } else {
             // Connecting/Upgrading/etc.: regular wake-word flow.
@@ -93,7 +92,7 @@ def patch_application(root, make_backup):
         (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True,
          b"void SendSkillText(const std::string& text);"),
         (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False,
-         b"skill text sent (fresh session)"),
+         b"SendSkillText: playback session (speaking, no microphone)"),
     ]
     for path, anchor, block, after, v2_marker in targets:
         if not os.path.isfile(path):

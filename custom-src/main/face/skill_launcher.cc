@@ -7,23 +7,21 @@
 
 #define TAG "SkillLauncher"
 
-// Транспорт кнопок — штатный WakeWordInvoke (r30, «через Разговор»):
-// открывает нормальную сессию с auto-listen, сервер отвечает и стримит
-// аудио/музыку в это же соединение, голосовые «стоп»/«пауза» и кнопка
-// «Стоп» прерывают поток. v2 SendSkillText (fresh session -> Idle) не
-// используется: серверный стрим волны/музыки привязан к WS-соединению,
-// и на следующей кнопке устройство закрывало его (conn_closed), а в Idle
-// аудио не воспроизводилось.
+// Транспорт кнопок — Application::SendSkillText(): Idle -> свежая сессия
+// hello -> listen/detect -> Speaking (режим воспроизведения, БЕЗ микрофона
+// и БЕЗ listening); Speaking/Listening -> только listen/detect в текущую
+// сессию, без abort. Так музыка/волна идут в том же WS, а нажатия
+// «пропусти»/«стоп»/«пауза» не создают новый коннект и не рвут поток.
 bool XiaozhiSendSkillText(const char* text) {
     if (text == nullptr || text[0] == '\0') return false;
-    Application::GetInstance().WakeWordInvoke(std::string(text));
+    Application::GetInstance().SendSkillText(std::string(text));
     ESP_LOGI(TAG, "skill text sent: %s", text);
     return true;
 }
 
 void SkillLauncher::Launch(const SkillDef& skill) {
     ESP_LOGI(TAG, "launch skill '%s' -> '%s'", skill.label, skill.phrase);
-    // WakeWordInvoke сам маршалит на главный цикл (Schedule, как ToggleChatState,
+    // SendSkillText сам маршалит на главный цикл (Schedule, как ToggleChatState,
     // который штатно вызывается из LVGL-колбэков тапов), поэтому колбэк
     // кнопки может звать его напрямую из потока LVGL.
     XiaozhiSendSkillText(skill.phrase);
