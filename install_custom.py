@@ -38,7 +38,7 @@ APP_H_DECL = """
     void SendSkillText(const std::string& text);""".encode("utf-8")
 APP_CC_ANCHOR = b"void Application::WakeWordInvoke(const std::string& wake_word) {"
 APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
-    // SendSkillText: playback session (speaking, no microphone)
+    // SendSkillText: playback session v2 (idle -> speaking, no microphone)
     if (text.empty()) {
         return;
     }
@@ -75,6 +75,9 @@ APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
             // not in Listening ("Слушаю"). Wave/music keep Speaking until stop.
             listening_mode_ = kListeningModeManualStop;
             protocol_->SendWakeWordDetected(text);
+            // StateMachine разрешает Connecting -> Idle -> Speaking
+            // (прямой Connecting -> Speaking = Invalid state transition).
+            SetDeviceState(kDeviceStateIdle);
             SetDeviceState(kDeviceStateSpeaking);
             ESP_LOGI(TAG, "skill text sent (fresh session): %s", text.c_str());
         } else {
@@ -92,7 +95,7 @@ def patch_application(root, make_backup):
         (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True,
          b"void SendSkillText(const std::string& text);"),
         (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False,
-         b"SendSkillText: playback session (speaking, no microphone)"),
+         b"SendSkillText: playback session v2 (idle -> speaking, no microphone)"),
     ]
     for path, anchor, block, after, v2_marker in targets:
         if not os.path.isfile(path):
