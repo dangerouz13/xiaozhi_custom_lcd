@@ -18,7 +18,9 @@
 // текст, прогнать его через try_handle_fast_skill_sync(conn, text).
 //
 // Single point of truth для транспорта — XiaozhiSendSkillText() в .cc:
-// транспорт — публичный Application::WakeWordInvoke() (проверено на v2.6.0).
+// транспорт — Application::SendSkillText() (патч install_custom.py, v2):
+// Speaking/Listening — только listen/detect; Idle — свежая сессия hello ->
+// listen/detect без микрофона; иначе — штатный WakeWordInvoke() (v2.6.0).
 // Если в будущей ревизии API переедет — править одну строку там.
 
 #include <string>

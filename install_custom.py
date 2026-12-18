@@ -9,6 +9,118 @@ SRC = os.path.join(HERE, "custom-src")
 
 CHECK = "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc"
 
+# Патч апстрима v2.6.0: добавляет Application::SendSkillText() — транспорт
+# кнопок экрана СКИЛЫ без микрофона и без «Слушаю» (v2, исправление коммита
+# 6517132, где кнопки оставались мёртвыми). Три ветки:
+#   Speaking/Listening — сессия жива (аудио реально течёт): шлём только
+#                        listen/detect, без abort и смены состояния;
+#   Idle               — всегда СВЕЖАЯ сессия: Connecting -> OpenAudioChannel
+#                        -> listen/detect -> Idle. OpenAudioChannel всегда
+#                        создаёт новый websocket (websocket_protocol.cc:91),
+#                        поэтому мёртвый полусокет не переиспользуется.
+#                        listening_mode_ = kListeningModeManualStop, чтобы
+#                        после tts stop устройство ушло в Idle, а не в
+#                        Listening («Слушаю») и не включало микрофон;
+#   остальное          — штатный WakeWordInvoke().
+# Плюс локальный фидбек SetChatMessage("system", ...): нажатие всегда видно;
+# подряд идущие system-пузыри схлопываются (lcd_display.cc:601), в тайтл
+# «Волны» не попадают (lcd_ui.cc фильтрует role=="user").
+# Якоря — точные строки v2.6.0; при смене версии установка упадёт с ошибкой.
+# Кириллические строки в C++-коде — причина, почему блоки объявлены как str
+# и кодируются в utf-8: bytes-литералы Python допускают только ASCII.
+APP_H_ANCHOR = b"    void WakeWordInvoke(const std::string& wake_word);"
+APP_H_DECL = """
+    /**
+     * Send skill text to the server as wake-word detection (listen/detect)
+     * WITHOUT changing device state or aborting current playback. Falls back
+     * to the regular wake-word flow when no audio channel is open.
+     */
+    void SendSkillText(const std::string& text);""".encode("utf-8")
+APP_CC_ANCHOR = b"void Application::WakeWordInvoke(const std::string& wake_word) {"
+APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
+    if (text.empty()) {
+        return;
+    }
+    Schedule([this, text]() {
+        auto display = Board::GetInstance().GetDisplay();
+        auto state = GetDeviceState();
+        // Local feedback: the button press is never visibly dead. Role "system"
+        // is rendered by the stock bubble code and collapses consecutive bubbles.
+        display->SetChatMessage("system", ("кнопка: " + text).c_str());
+        if (!protocol_) {
+            ESP_LOGE(TAG, "SendSkillText: no protocol");
+            return;
+        }
+        if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+            // Session is alive (audio is actually flowing): message only, no
+            // AbortSpeaking, no state change. The server routes the phrase
+            // through fast skills (listen/detect) while playback continues.
+            protocol_->SendWakeWordDetected(text);
+            ESP_LOGI(TAG, "skill text sent (in-session): %s", text.c_str());
+        } else if (state == kDeviceStateIdle) {
+            // Fresh session WITHOUT the microphone and WITHOUT listen/start
+            // (the hello -> listen/detect pattern the server handles).
+            if (!SetDeviceState(kDeviceStateConnecting)) {
+                return;
+            }
+            // OpenAudioChannel() always creates a brand-new websocket
+            // (websocket_protocol.cc:91), so a stale half-open socket is never
+            // reused; calling CloseAudioChannel() first is not needed.
+            if (!protocol_->OpenAudioChannel()) {
+                SetDeviceState(kDeviceStateIdle);
+                display->SetChatMessage("system", "нет связи с сервером");
+                ESP_LOGE(TAG, "SendSkillText: open audio channel failed");
+                return;
+            }
+            // The response tts stop lands in Idle, not in "listening": manual
+            // stop overrides the auto-stop default for this whole session.
+            listening_mode_ = kListeningModeManualStop;
+            protocol_->SendWakeWordDetected(text);
+            SetDeviceState(kDeviceStateIdle);
+            ESP_LOGI(TAG, "skill text sent (fresh session): %s", text.c_str());
+        } else {
+            // Connecting/Upgrading/etc.: regular wake-word flow.
+            WakeWordInvoke(text);
+        }
+    });
+}
+
+""".encode("utf-8")
+
+def patch_application(root, make_backup):
+    """Вставляет SendSkillText в апстрим main/application.h/.cc. Идемпотентно."""
+    targets = [
+        (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True),
+        (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False),
+    ]
+    for path, anchor, block, after in targets:
+        if not os.path.isfile(path):
+            print(f"Не найден {path} — это точно корень xiaozhi-esp32?")
+            return False
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if b"SendSkillText" in data:
+            print(f"Уже пропатчен: {os.path.basename(path)}")
+            continue
+        if anchor not in data:
+            print(f"Якорь не найден в {path} — версия прошивки не v2.6.0?")
+            return False
+        eol = b"\r\n" if b"\r\n" in data else b"\n"
+        block = block.replace(b"\n", eol)
+        if after:
+            ins = data.index(anchor) + len(anchor)
+            new = data[:ins] + eol + block + data[ins:]
+        else:
+            new = data.replace(anchor, block + anchor)
+        if make_backup:
+            bak = path + ".orig"
+            if not os.path.isfile(bak):
+                shutil.copy2(path, bak)
+        with open(path, "wb") as fh:
+            fh.write(new)
+        print(f"Запатчен: {os.path.basename(path)} (добавлен SendSkillText)")
+    return True
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--path", required=True, help="путь к клонированному xiaozhi-esp32")
@@ -36,6 +148,8 @@ def main():
             shutil.copy(src_f, dst_f)  # copy (не copy2): свежий mtime, чтобы ninja пересобрал
             os.utime(dst_f, None)      # принудительно выставляем текущее время
             n += 1
+    if not patch_application(root, not args.no_backup):
+        sys.exit(1)
     print(f"Готово: скопировано {n} файлов. Резервные копии — *.orig.")
     print("Теперь: idf.py set-target esp32s3 && idf.py build")
 
