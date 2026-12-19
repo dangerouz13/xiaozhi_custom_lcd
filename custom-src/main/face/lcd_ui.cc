@@ -28,30 +28,24 @@
 #include <stdlib.h>
 #include <atomic>
 #include <mutex>
+#include <utility>
+#include <vector>
 #include <esp_timer.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 
 #define TAG "LcdUI"
 
-// ---------------- «сейчас играет»: серверный тайтл ----------------
-// Пишется из httpd-таска (POST /api/nowplaying) и из SetChatMessage (display-hook),
-// читается из LVGL-таймера (TimerCb). Только данные, без LVGL-вызовов — потому
-// безопасен из любого таска под одним мьютексом.
+// ---------------- серверный заголовок (совместимость /api/nowplaying) --------
+// Пишется из httpd-таска (POST /api/nowplaying) и из SetChatMessage
+// (display-hook), читается из GET /api/nowplaying. На экране строка «сейчас
+// играет» с первой страницы убрана. Только данные, без LVGL-вызовов.
 static std::mutex g_np_mutex;
 static std::string g_np_text;              // последнее серверное название ("" = нет)
-static uint32_t g_np_stamp_ms = 0;         // esp_timer-мс записи (для TTL 120 c)
-static constexpr uint32_t kNpTtlMs = 120000;
 
 void LcdUiPushNowPlaying(const std::string& text) {
     std::lock_guard<std::mutex> lk(g_np_mutex);
-    if (text.empty()) {
-        g_np_text.clear();
-        g_np_stamp_ms = 0;
-    } else {
-        g_np_text = text;
-        g_np_stamp_ms = (uint32_t)(esp_timer_get_time() / 1000);
-    }
+    g_np_text = text;
 }
 
 std::string LcdUiGetNowPlaying() {
@@ -67,6 +61,8 @@ static std::atomic<bool> g_wave_wanted{false};
 // Сессия «Волны»: «Волна» открыла оверлей и играет до «Стоп». Кнопка X лишь
 // сворачивает оверлей (wanted=false), музыка играет; новый трек переоткрывает.
 static std::atomic<bool> g_wave_session{false};
+// Меню «Музыка»: открывается кнопкой «Музыка» на экране скиллов.
+static std::atomic<bool> g_music_menu_wanted{false};
 static std::mutex g_wave_mutex;
 static std::string g_wave_title;        // последний заголовок «Артист - Трек»
 static uint32_t g_wave_title_seq = 0;   // менялся — ставим заголовок и обложку
@@ -748,6 +744,8 @@ void LcdUI::BuildWeatherScene(lv_obj_t* tile) {
 
     scene_kind_ = -1;
     RebuildScene(SceneKind(Weather::GetInstance().Get().code));
+    // Карточка погоды создана раньше сцены в tile — поднимаем её поверх.
+    if (weather_card_ != nullptr) lv_obj_move_foreground(weather_card_);
 }
 
 void LcdUI::RebuildScene(int kind) {
@@ -805,6 +803,9 @@ void LcdUI::RebuildScene(int kind) {
         case 6: SceneBuildCloud(scene_area_, 150, 74, SC(0x8A93A0), 140);
                 SceneBuildFalling(scene_area_, false); break;
     }
+    // Карточка погоды всегда поверх анимированной сцены (независимо от того,
+    // кто из них создан позже / сколько детей добавлено в сцену).
+    if (weather_card_ != nullptr) lv_obj_move_foreground(weather_card_);
 }
 
 void LcdUI::SetFaceSuppressed(bool on) {
@@ -863,29 +864,6 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_obj_center(lbl_weather_);
 
     SyncWeatherCardVisibility();  // учтёт настройку weather_on_
-
-    // Строка «сейчас играет»: узкая полупрозрачная полоса НАД карточкой погоды.
-    // Карточка (48 px, BOTTOM_MID) занимает низ страницы; ставим метку на
-    // 2 px выше её верха, чтобы не перекрывать ни текст погоды, ни точки-навигацию
-    // (точки — на самом низу экрана). Сверху глаза (canvas) — метка рисуется позже
-    // canvas и полупрозрачна, поэтому глаза видны сквозь неё.
-    if (lbl_nowplaying_ == nullptr) {
-        lbl_nowplaying_ = lv_label_create(tile);
-        lv_obj_set_style_text_color(lbl_nowplaying_, Col(0xDCE6F5), 0);
-        lv_obj_set_width(lbl_nowplaying_, kW - 24);
-        lv_label_set_long_mode(lbl_nowplaying_, LV_LABEL_LONG_SCROLL_CIRCULAR);
-        lv_obj_set_style_text_align(lbl_nowplaying_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_set_style_bg_color(lbl_nowplaying_, Col(0x0A0E14), 0);
-        lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
-        lv_obj_set_style_radius(lbl_nowplaying_, 8, 0);
-        lv_obj_set_style_pad_hor(lbl_nowplaying_, 6, 0);
-        lv_obj_set_style_pad_ver(lbl_nowplaying_, 2, 0);
-        lv_label_set_text(lbl_nowplaying_, "");
-        // над верхом карточки (48 px): wall_on -3 - 48 - 2 = -53;
-        // wall_off -19 - 48 - 2 = -69
-        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -53 : -69);
-        lv_obj_add_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);  // пусто — не показываем
-    }
 }
 
 void LcdUI::BuildRadioPage(lv_obj_t* tile) {
@@ -936,12 +914,20 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
         if (strcmp(def->label, "Стоп") == 0) {
             g_wave_session.store(false);  // снимаем и оверлей «Волны»
             g_wave_wanted.store(false);
+            g_music_menu_wanted.store(false);
             // панель может быть свёрнута (X) и не дойти до сброса в RefreshWave
             WaveCoverCancel();
             SkillLauncher::StopAll();
             return;
         }
+        // «Музыка» — меню на устройстве (категории/треки), без голосовой фразы.
+        if (strcmp(def->label, "Музыка") == 0) {
+            g_wave_wanted.store(false);  // оверлей «Волны» не перекрывает меню
+            g_music_menu_wanted.store(true);
+            return;
+        }
         if (strcmp(def->label, "Волна") == 0) {
+            g_music_menu_wanted.store(false);
             g_wave_session.store(true);
             g_wave_wanted.store(true);
         }
@@ -989,6 +975,222 @@ void LcdUI::BuildSkillPage(lv_obj_t* tile) {
     lv_obj_t* hint = NewLabel(tile, "кнопки = голосовые команды", 0x6B7488);
     int last_row_bottom = y0 + ((rows > 0 ? rows : 1) - 1) * (bh + gy) + bh;
     lv_obj_set_pos(hint, x0, last_row_bottom + 4);
+}
+
+// ---------------- меню «Музыка» (lv_layer_top) ----------------
+// Корень — 4 категории (Жанры / Лента / Рекомендуемые / Из лайков). Жанры
+// запрашивают список жанров (/music/tracks?section=genres), затем треки
+// genre:<id>; остальные — сразу треки раздела. Список прокручиваемый, выбор
+// трека уходит служебной командой __xz_music__:play:<section>|<track_id>.
+void LcdUI::MusicCloseBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    g_music_menu_wanted.store(false);
+}
+
+void LcdUI::MusicBackBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    LcdUI::GetInstance().ShowMusicRoot();
+}
+
+void LcdUI::MusicRowBtnCb(lv_event_t* e) {
+    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    if (!btn) return;
+    LcdUiTouchMark();
+    auto& ui = LcdUI::GetInstance();
+    uintptr_t v = (uintptr_t)lv_obj_get_user_data(btn);
+    if (v == 0 || v > ui.music_items_.size()) return;
+    const MusicMenuEntry item = ui.music_items_[v - 1];  // копия: список перестроится
+    if (ui.music_view_ == 0) {
+        if (item.id == "genres") {
+            ui.RequestMusicSection("genres", "Жанры");
+        } else if (item.id == "feed") {
+            ui.RequestMusicSection("feed", "Лента");
+        } else if (item.id == "recommended") {
+            ui.RequestMusicSection("recommended", "Рекомендуемые");
+        } else if (item.id == "likes") {
+            ui.RequestMusicSection("likes", "Из лайков");
+        }
+    } else if (ui.music_view_ == 1) {
+        ui.RequestMusicSection("genre:" + item.id, item.title.c_str());
+    } else if (ui.music_view_ == 2) {
+        std::string cmd = "__xz_music__:play:" + ui.music_section_ + "|" + item.id;
+        // Закрыть меню и открыть оверлей «Волны»: заголовок/обложка
+        // придут из send_display_message (stt -> SetChatMessage("user")).
+        g_music_menu_wanted.store(false);
+        WaveCoverCancel();  // старый запрос обложки больше не нужен
+        g_wave_session.store(true);
+        g_wave_wanted.store(true);
+        XiaozhiSendSkillText(cmd.c_str());
+    }
+}
+
+void LcdUI::RenderMusicRows() {
+    if (music_list_ == nullptr) return;
+    while (lv_obj_get_child_cnt(music_list_) > 0) {
+        lv_obj_del(lv_obj_get_child(music_list_, 0));
+    }
+    if (music_items_.empty()) {
+        const char* txt = music_pending_ ? "Загрузка..."
+                                         : (music_error_ ? "Не удалось загрузить" : "Пусто");
+        lv_obj_t* l = NewLabel(music_list_, txt, 0x8A94A8);
+        lv_obj_set_width(l, kW - 32);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+        return;
+    }
+    const lv_font_t* f = UiFontCopy();
+    // Высота строки меню по метрике шрифта (noto_sans 20 -> line_height ~26):
+    // фиксированная высота 28 px меньше строки текста, из-за чего заголовки
+    // переносились на вторую строку и наезжали на соседние кнопки.
+    int line_h = (f != nullptr && f->line_height > 0) ? (int)f->line_height : 26;
+    int row_h = line_h + 10;
+    if (row_h < 32) row_h = 32;
+    if (row_h > 44) row_h = 44;
+    const int label_w = (kW - 32) - 16;  // кнопка минус pad_hor 8*2
+    for (size_t i = 0; i < music_items_.size(); ++i) {
+        lv_obj_t* b = lv_button_create(music_list_);
+        lv_obj_set_size(b, kW - 32, row_h);
+        lv_obj_set_style_pad_hor(b, 8, 0);
+        lv_obj_set_style_pad_ver(b, 0, 0);
+        lv_obj_set_style_bg_color(b, Col(0x1B2433), 0);
+        lv_obj_set_style_radius(b, 6, 0);
+        lv_obj_t* l = lv_label_create(b);
+        if (f != nullptr) lv_obj_set_style_text_font(l, f, 0);
+        lv_obj_set_style_text_color(l, Col(0xDCE6F5), 0);
+        lv_obj_set_width(l, label_w);
+        // Одна строка: высота ровно в одну строку шрифта + LONG_DOT режет
+        // хвост многоточием (при авто-высоте DOT переносил текст на 2 строки).
+        lv_obj_set_height(l, line_h);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
+        lv_label_set_text(l, music_items_[i].title.c_str());
+        lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+        lv_obj_set_user_data(b, (void*)(uintptr_t)(i + 1));
+        lv_obj_add_event_cb(b, MusicRowBtnCb, LV_EVENT_CLICKED, nullptr);
+    }
+}
+
+void LcdUI::ShowMusicRoot() {
+    music_view_ = 0;
+    music_pending_ = false;
+    music_error_ = false;
+    music_section_.clear();
+    music_items_.clear();
+    music_items_.push_back({"genres", "Жанры"});
+    music_items_.push_back({"feed", "Лента"});
+    music_items_.push_back({"recommended", "Рекомендуемые"});
+    music_items_.push_back({"likes", "Из лайков"});
+    if (music_title_ != nullptr) lv_label_set_text(music_title_, "МУЗЫКА");
+    if (music_back_ != nullptr) lv_obj_add_flag(music_back_, LV_OBJ_FLAG_HIDDEN);
+    // Перерисовку откладываем до StateTimerCb: колбэк кнопки ещё выполняется.
+    music_rebuild_ = true;
+}
+
+void LcdUI::RequestMusicSection(const std::string& section, const char* title) {
+    music_pending_ = true;
+    music_error_ = false;
+    music_pending_section_ = section;
+    music_section_ = section;
+    music_items_.clear();
+    if (music_title_ != nullptr && title != nullptr) lv_label_set_text(music_title_, title);
+    if (music_back_ != nullptr) lv_obj_remove_flag(music_back_, LV_OBJ_FLAG_HIDDEN);
+    // Не удаляем кнопку-источник события внутри её колбэка: список
+    // перерисует StateTimerCb (RefreshMusicMenu) по флагу.
+    music_rebuild_ = true;
+    MusicMenuRequestTracks(section);
+}
+
+void LcdUI::BuildMusicMenu() {
+    music_panel_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(music_panel_);
+    lv_obj_set_size(music_panel_, kW, kH);
+    lv_obj_set_pos(music_panel_, 0, 0);
+    lv_obj_set_style_bg_color(music_panel_, Col(0x070A10), 0);
+    lv_obj_set_style_bg_opa(music_panel_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(music_panel_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(music_panel_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(music_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
+                        LV_EVENT_CLICKED, nullptr);
+    const lv_font_t* f = UiFontCopy();
+    if (f != nullptr) lv_obj_set_style_text_font(music_panel_, f, 0);
+
+    music_title_ = NewLabel(music_panel_, "МУЗЫКА", 0xCBA24A);
+    lv_obj_set_pos(music_title_, 8, 6);
+    lv_obj_set_width(music_title_, kW - 52);
+    if (f != nullptr && f->line_height > 0)
+        lv_obj_set_height(music_title_, (int)f->line_height);
+    lv_label_set_long_mode(music_title_, LV_LABEL_LONG_DOT);
+
+    lv_obj_t* close = NewBtn(music_panel_, "X", 28, 24, MusicCloseBtnCb);
+    lv_obj_set_pos(close, kW - 34, 2);
+
+    music_back_ = NewBtn(music_panel_, "Назад", 56, 24, MusicBackBtnCb);
+    lv_obj_set_pos(music_back_, 6, 32);
+    lv_obj_add_flag(music_back_, LV_OBJ_FLAG_HIDDEN);
+
+    music_list_ = lv_obj_create(music_panel_);
+    lv_obj_remove_style_all(music_list_);
+    lv_obj_set_pos(music_list_, 6, 60);
+    lv_obj_set_size(music_list_, kW - 12, kH - 66);
+    lv_obj_set_style_bg_opa(music_list_, LV_OPA_TRANSP, 0);
+    lv_obj_set_flex_flow(music_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(music_list_, 4, 0);
+    lv_obj_set_style_pad_all(music_list_, 2, 0);
+    lv_obj_add_flag(music_list_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(music_list_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(music_list_, LV_SCROLLBAR_MODE_AUTO);
+
+    ShowMusicRoot();
+    // BuildMusicMenu вызван из таймера — рисуем список сразу.
+    music_rebuild_ = false;
+    RenderMusicRows();
+}
+
+void LcdUI::DestroyMusicMenu() {
+    if (music_panel_ != nullptr) {
+        lv_obj_del(music_panel_);
+        music_panel_ = nullptr;
+    }
+    music_title_ = nullptr;
+    music_list_ = nullptr;
+    music_back_ = nullptr;
+    music_items_.clear();
+    music_pending_ = false;
+    music_error_ = false;
+    music_rebuild_ = false;
+    music_pending_section_.clear();
+    music_section_.clear();
+}
+
+// Единственный владелец LVGL-объектов меню — StateTimerCb (lock уже взят).
+void LcdUI::RefreshMusicMenu() {
+    const bool want = g_music_menu_wanted.load(std::memory_order_relaxed);
+    if (music_panel_ == nullptr) {
+        if (want) BuildMusicMenu();
+        return;
+    }
+    if (!want) {
+        DestroyMusicMenu();
+        return;
+    }
+    if (music_rebuild_) {
+        music_rebuild_ = false;
+        RenderMusicRows();
+    }
+    MusicMenuResult res;
+    if (!MusicMenuTake(res)) return;
+    if (res.categories) return;  // корень статический (эндпоинт для совместимости)
+    if (!music_pending_ || res.section != music_pending_section_) return;
+    music_pending_ = false;
+    music_error_ = !res.ok;
+    if (res.ok) {
+        music_view_ = res.genres ? 1 : 2;
+        music_section_ = res.section;
+        music_items_ = std::move(res.items);
+    } else {
+        music_items_.clear();
+    }
+    RenderMusicRows();
 }
 
 // ---------------- оверлей «Волны» ----------------
@@ -1312,6 +1514,10 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
             const lv_font_t* copy = UiFontCopy();
             if (copy != nullptr) lv_obj_set_style_text_font(ui->wave_panel_, copy, 0);
         }
+        if (ui->music_panel_ != nullptr) {
+            const lv_font_t* copy = UiFontCopy();
+            if (copy != nullptr) lv_obj_set_style_text_font(ui->music_panel_, copy, 0);
+        }
     }
     DeviceState st = Application::GetInstance().GetDeviceState();
     const char* txt = "";
@@ -1337,6 +1543,7 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
         lv_obj_set_style_text_color(ui->lbl_state_, Col(col), 0);
     }
     ui->RefreshWave();  // оверлей «Волны» (show/hide, заголовок, обложка)
+    ui->RefreshMusicMenu();  // меню «Музыка» (show/hide, приём данных)
 }
 
 // ---------------- фон и страницы ----------------
@@ -1391,15 +1598,9 @@ void LcdUI::ApplyFgPalette() {
     if (weather_card_ != nullptr) {
         lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_TRANSP, 0);
         lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
+        // после смены палитры сцена перестраивается — держим карточку поверх
+        lv_obj_move_foreground(weather_card_);
         if (lbl_weather_) lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
-    }
-    if (lbl_nowplaying_ != nullptr) {
-        // полосе «сейчас играет» не трогаем: тёмная плашка со светлым текстом
-        // читаема и на белом; ниже карточки она не залезает
-        lv_obj_set_style_bg_opa(lbl_nowplaying_, LV_OPA_60, 0);
-        // карточка сменила y-смещение (wall_on_ -3 / wall_off -19) при переключении
-        // обоев — держим метку на 2 px над её верхом (48 px высота)
-        lv_obj_align(lbl_nowplaying_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -53 : -69);
     }
     // сцена погоды перерисовывается под новую палитру обоев
     if (scene_area_ != nullptr) {
@@ -1759,74 +1960,6 @@ void LcdUI::RefreshMusicWidgets() {
     }
 }
 
-// Строка «сейчас играет» на странице глаз. Вызывается из TimerCb (LVGL-поток,
-// lock уже взят). Приоритет: локальное радио -> трек SD -> эфир сервера.
-// Серверный тайтл живёт max kNpTtlMs с момента записи либо пока устройство
-// в Speaking; ушёл из Speaking — сбрасываем. Собираем в heap (std::string),
-// кадровый буфер функции держим крошечным.
-void LcdUI::RefreshNowPlaying() {
-    if (lbl_nowplaying_ == nullptr) return;
-
-    auto& r = RadioPlayer::GetInstance();
-    auto& m = SdMusic::GetInstance();
-    const bool radio = r.IsPlaying();
-    const bool music = m.IsPlaying();
-    const bool speaking =
-        (Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking);
-    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-
-    std::string text;
-    bool show = false;
-    bool srv_shown = false;
-
-    if (radio) {
-        text = "Радио: ";
-        text += r.CurrentName();
-        show = true;
-    } else if (music) {
-        text = "Трек: ";
-        text += m.CurrentTitle();
-        show = true;
-    } else if (speaking) {
-        std::string srv;
-        uint32_t stamp = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_np_mutex);
-            srv = g_np_text;
-            stamp = g_np_stamp_ms;
-        }
-        const bool fresh = !srv.empty() && (uint32_t)(now - stamp) <= kNpTtlMs;
-        if (fresh) {
-            text = srv;
-            srv_shown = true;
-            show = true;
-        } else {
-            text = "Эфир...";
-            show = true;
-        }
-    }
-
-    // уход из режима серверного тайтла (закончился Speaking / TTL / перехватили
-    // радио или музыка) — убираем накопленное серверное название
-    if (np_server_active_ && !srv_shown) {
-        std::lock_guard<std::mutex> lk(g_np_mutex);
-        g_np_text.clear();
-        g_np_stamp_ms = 0;
-    }
-    np_server_active_ = srv_shown;
-
-    if (!show) {
-        if (!lv_obj_has_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN))
-            lv_obj_add_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    lv_obj_remove_flag(lbl_nowplaying_, LV_OBJ_FLAG_HIDDEN);
-    const char* cur = lv_label_get_text(lbl_nowplaying_);
-    if (cur == nullptr || std::strcmp(cur, text.c_str()) != 0) {
-        lv_label_set_text(lbl_nowplaying_, text.c_str());
-    }
-}
-
 void LcdUI::TimerCb(lv_timer_t* t) {
     auto* ui = static_cast<LcdUI*>(lv_timer_get_user_data(t));
     if (!ui || ui->screen_ == nullptr) return;
@@ -1889,12 +2022,11 @@ void LcdUI::TimerCb(lv_timer_t* t) {
             WeatherTempDeg(t_now, sizeof(t_now), w.temp);
             WeatherTempDeg(t_min, sizeof(t_min), w.temp_min);
             WeatherTempDeg(t_max, sizeof(t_max), w.temp_max);
-            // город не пишем: карточка на странице глаз узкая, третья строка
-            // упиралась в canvas глаз и резалась. Город остаётся в подписи
-            // анимированной сцены (lbl_scene_desc_) и в таскбаре.
-            snprintf(s, sizeof(s), "%s°, %s\nмин %s° / макс %s°, влажн. %d%%",
-                     t_now,
-                     Weather::CodeToRu(w.code), t_min, t_max, w.humidity);
+            // Компактно в две строки (без третьей и без ручного сдвига):
+            // строка 1 — текущая температура и состояние, строка 2 — диапазон
+            // мин..макс и влажность. Город остаётся в подписи сцены и таскбаре.
+            snprintf(s, sizeof(s), "%s°, %s\n%s°..%s°, влажн. %d%%",
+                     t_now, Weather::CodeToRu(w.code), t_min, t_max, w.humidity);
             lv_label_set_text(ui->lbl_weather_, s);
         } else {
             lv_label_set_text(ui->lbl_weather_, "погода загружается...");
@@ -1903,5 +2035,4 @@ void LcdUI::TimerCb(lv_timer_t* t) {
 
     ui->RefreshRadioWidgets();
     ui->RefreshMusicWidgets();
-    ui->RefreshNowPlaying();
 }

@@ -6,12 +6,12 @@
 #include <lvgl.h>
 #include <cstdint>
 #include <string>
+#include <vector>
+#include "music_menu.h"
 
-// Строка «сейчас играет» на первом экране (страница глаз). Заполняется из
-// TimerCb по приоритету: радио -> трек SD -> эфир сервера. Серверные навыки
-// (music/wave/story) передают точное название через POST /api/nowplaying,
-// который вызывает LcdUiPushNowPlaying(). Пустая строка = сброс (конец навыка).
-// Вызывать можно из любого таска (защито мьютексом), LVGL-мутаций здесь нет.
+// Совместимость /api/nowplaying: серверный заголовок «сейчас играет».
+// На экране не отображается (строку с первой страницы убрали), данные
+// хранятся для GET /api/nowplaying. Вызывать можно из любого таска.
 void LcdUiPushNowPlaying(const std::string& text);
 // Текущее серверное название (для GET /api/nowplaying) или "" если ничего.
 std::string LcdUiGetNowPlaying();
@@ -126,7 +126,19 @@ private:
     bool page_hidden(int idx) const { return !page_on_[idx]; }
     void RefreshRadioWidgets();
     void RefreshMusicWidgets();
-    void RefreshNowPlaying();   // строка «сейчас играет» на странице глаз
+
+    // меню «Музыка» (lv_layer_top): категории -> жанры/треки -> запуск трека.
+    // Данные тянет фон-таск music_menu, LVGL-объекты строит RefreshMusicMenu
+    // из StateTimerCb (как оверлей «Волны»).
+    void BuildMusicMenu();      // под LVGL-lock
+    void DestroyMusicMenu();    // под LVGL-lock
+    void RefreshMusicMenu();    // из StateTimerCb: show/hide + приём ответа
+    void RenderMusicRows();     // перерисовать строки music_list_
+    void ShowMusicRoot();       // корневые категории (статикой)
+    void RequestMusicSection(const std::string& section, const char* title);
+    static void MusicCloseBtnCb(lv_event_t* e);
+    static void MusicBackBtnCb(lv_event_t* e);
+    static void MusicRowBtnCb(lv_event_t* e);
 
     // оверлей «Волны» (lv_layer_top, поверх всего): обложка + заголовок +
     // альбом + Лайк/Диз/Дальше/Стоп + X. Строится/снимается из StateTimerCb по
@@ -152,8 +164,19 @@ private:
     // страница глаз
     lv_obj_t* lbl_weather_ = nullptr;   // текст погоды на подложке
     lv_obj_t* weather_card_ = nullptr;  // полупрозрачная подложка под текст
-    lv_obj_t* lbl_nowplaying_ = nullptr; // строка «сейчас играет» над карточкой погоды
-    bool np_server_active_ = false;      // показываем серверный тайтл (сброс при уходе из Speaking)
+
+    // меню «Музыка» на lv_layer_top()
+    lv_obj_t* music_panel_ = nullptr;
+    lv_obj_t* music_title_ = nullptr;
+    lv_obj_t* music_list_ = nullptr;
+    lv_obj_t* music_back_ = nullptr;
+    bool music_pending_ = false;       // ждём ответ по разделу
+    bool music_error_ = false;         // последний запрос не удался
+    bool music_rebuild_ = false;       // перерисовать список из StateTimerCb
+    std::string music_pending_section_;
+    std::string music_section_;        // текущий раздел треков (для команды)
+    int music_view_ = 0;               // 0=категории, 1=жанры, 2=треки
+    std::vector<MusicMenuEntry> music_items_;
 
     // оверлей «Волны»: обложка/заголовок/кнопки на lv_layer_top()
     lv_obj_t* wave_panel_ = nullptr;
