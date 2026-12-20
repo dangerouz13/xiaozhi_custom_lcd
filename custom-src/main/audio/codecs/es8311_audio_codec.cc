@@ -4,6 +4,8 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
+#include "mic_tuning.h"
+
 #define TAG "Es8311AudioCodec"
 
 Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, int input_sample_rate, int output_sample_rate,
@@ -16,7 +18,8 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     output_sample_rate_ = output_sample_rate;
     pa_pin_ = pa_pin;
     pa_inverted_ = pa_inverted;
-    input_gain_ = 30;
+    // [custom] PGA микрофона из NVS («mic»/«pga», дефолт 30 дБ).
+    input_gain_ = (float)MicTuning::Get().pga_db;
 
     assert(input_sample_rate_ == output_sample_rate_);
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
@@ -99,12 +102,16 @@ void Es8311AudioCodec::UpdateDeviceState() {
             .mclk_multiple = 0,
         };
         ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
+        // [custom] PGA и цифровой буст ADC из MicTuning (NVS/веб, /api/mic):
+        // регистр 0x17: 0xBF = 0 дБ, 0xCB = +6 дБ, 0xD7 = +12 дБ.
+        MicTuningConfig mic = MicTuning::Get();
+        input_gain_ = (float)mic.pga_db;
         ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
-        // [custom fix] цифровой буст микрофона: +12 дБ (регистр 0x17, по умолчанию 0xBF = 0 дБ;
-        // при излишней чувствительности заменить на 0xCB = +6 дБ)
-        uint8_t adc_vol = 0xD7;
-        ctrl_if_->write_reg(ctrl_if_, 0x17, 1, &adc_vol, 1);
+        uint8_t adc_vol = (uint8_t)MicTuning::BoostRegValue(mic.boost_db);
+        esp_err_t ret = ctrl_if_->write_reg(ctrl_if_, 0x17, 1, &adc_vol, 1);
+        ESP_LOGI(TAG, "mic tuning applied: PGA=%d dB ADC boost=+%d dB (reg 0x17=0x%02X, ret=%d)",
+                 mic.pga_db, mic.boost_db, adc_vol, (int)ret);
     } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
         ESP_ERROR_CHECK(esp_codec_dev_close(dev_));
         esp_codec_dev_delete(dev_);
@@ -180,6 +187,35 @@ void Es8311AudioCodec::SetOutputVolume(int volume) {
         ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, volume));
     }
     AudioCodec::SetOutputVolume(volume);
+}
+
+void Es8311AudioCodec::SetInputGain(float gain) {
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    if (dev_ != nullptr) {
+        esp_err_t ret = esp_codec_dev_set_in_gain(dev_, gain);
+        ESP_LOGI(TAG, "SetInputGain %.0f dB (ret=%d)", gain, (int)ret);
+    }
+    AudioCodec::SetInputGain(gain);
+}
+
+void Es8311AudioCodec::ApplyMicTuning() {
+    // Вызывается из веб-обработчика /api/mic (не из AudioService): держим
+    // data_if_mutex_ и не вызываем UpdateDeviceState, чтобы не пересечься с
+    // EnableInput/EnableOutput. Если кодек ещё не открыт, значения применятся
+    // в UpdateDeviceState при первом открытии.
+    MicTuningConfig mic = MicTuning::Get();
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+    input_gain_ = (float)mic.pga_db;
+    if (dev_ != nullptr) {
+        esp_err_t ret_gain = esp_codec_dev_set_in_gain(dev_, input_gain_);
+        uint8_t adc_vol = (uint8_t)MicTuning::BoostRegValue(mic.boost_db);
+        esp_err_t ret_boost = ctrl_if_->write_reg(ctrl_if_, 0x17, 1, &adc_vol, 1);
+        ESP_LOGI(TAG, "ApplyMicTuning: PGA=%d dB (ret=%d) ADC boost=+%d dB (reg 0x17=0x%02X, ret=%d)",
+                 mic.pga_db, (int)ret_gain, mic.boost_db, adc_vol, (int)ret_boost);
+    } else {
+        ESP_LOGI(TAG, "ApplyMicTuning: codec not open yet, PGA=%d dB boost=+%d dB saved for next open",
+                 mic.pga_db, mic.boost_db);
+    }
 }
 
 void Es8311AudioCodec::EnableInput(bool enable) {

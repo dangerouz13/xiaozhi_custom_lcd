@@ -71,12 +71,17 @@ ESP-IDF 6.1 — та же среда, что в официальном веб-с
 - **Камера** — настройка URL IP-камеры и предпросмотр снятого кадра;
 - **Радио** — список станций (воспроизведение по клику), громкость 0–100,
   добавление и удаление своих станций; статус «Играет/Остановлено»;
+- **Микрофон** — PGA ES8311 (0–42 дБ шагом 6), цифровой буст ADC (0/+6/+12 дБ),
+  AGC (вкл/выкл, режим WebRTC/WakeNet, целевой уровень, сжатие), кнопки
+  «Применить»/«Сброс» и живой уровень сигнала до/после AFE (peak/RMS/клип/VAD);
 - **Настройки** — тумблеры: движок глаз, случайные сценки в простое,
   ночное приглушение; статус устройства.
 
 REST API: `/api/status`, `/api/eyes/list`, `/api/eyes/emotion`, `/api/eyes/scene`,
 `/api/eyes/color`, `/api/eyes/say`, `/api/eyes/enabled`, `/api/eyes/idle_cycle`,
 `/api/eyes/night_dim`, `/api/camera/config`, `/api/camera/frame` (JPEG).
+Микрофон: `/api/mic` (GET — настройки и метрики, POST — частичное обновление
+`{pga_db,boost_db,agc,agc_mode,agc_gain_db,agc_target_dbfs}`).
 Радио: `/api/radio` (список и статус, GET), `/api/radio/play` `{index}` (POST),
 `/api/radio/stop` (POST), `/api/radio/volume` `{value}` (POST),
 `/api/radio/add` `{name,url}` (POST), `/api/radio/del` `{index}` (POST).
@@ -105,13 +110,22 @@ REST API: `/api/status`, `/api/eyes/list`, `/api/eyes/emotion`, `/api/eyes/scene
   ассистент сам снимает кадр и описывает его (инструмент MCP `self.camera.take_photo`);
 - URL камеры задаётся во вкладке «Камера» веб-интерфейса и хранится в NVS.
 
-### 4. Фикс полуглухого микрофона (ES8311 + AFE AGC)
-- `main/audio/engines/afe_audio_engine.cc` — включён WebRTC AGC:
-  `agc_init = true`, `agc_mode = AFE_AGC_MODE_WEBRTC`, `agc_compression_gain_db = 12`,
-  `agc_target_level_dbfs = 3`.
-- `main/audio/codecs/es8311_audio_codec.cc` — цифровой буст микрофона ADC:
-  регистр `0x17 = 0xD7` (+12 дБ, по умолчанию 0xBF = 0 дБ). Если будет ловить
-  лишние шорохи в тишине — поставьте `0xCB` (+6 дБ), строка помечена в коде.
+### 4. Фикс полуглухого микрофона (ES8311 + AFE AGC, runtime-настройка)
+- `main/audio/mic_tuning.h/.cc` — единое хранилище настроек микрофона в NVS
+  (namespace `mic`) и снимка метрик; меняется из вкладки «Микрофон» веба
+  (`/api/mic`) без перепрошивки.
+- `main/audio/engines/afe_audio_engine.cc/.h` — WebRTC AGC (по умолчанию
+  `agc_init = true`, `AFE_AGC_MODE_WEBRTC`, сжатие 12 дБ, target 3 = -3 dBFS),
+  параметры берутся из `MicTuning`; при смене AGC AFE пересоздаётся на лету
+  (`RecreateAfe`). Диагностика: лог `AFE config: ...` при создании AFE и
+  `mic raw: peak/rms/clip | afe: ... | vad=N` каждые ~2 с; те же значения —
+  в вебе (`/api/mic`).
+- `main/audio/codecs/es8311_audio_codec.cc/.h` — PGA (`esp_codec_dev_set_in_gain`,
+  0–42 дБ шагом 6, по умолчанию 30) и цифровой буст ADC (регистр `0x17`:
+  0xBF = 0 дБ, 0xCB = +6 дБ, 0xD7 = +12 дБ, по умолчанию +12), применяются
+  сразу через `ApplyMicTuning()`.
+- Подбор: при `raw clip > 0%` снижайте PGA/boost; при тихой речи поднимайте,
+  ориентир — raw rms около -35…-25 дБ при `clip = 0%`.
 
 ### 5. Экранные кнопки скиллов (main/face/skill_launcher.cc)
 

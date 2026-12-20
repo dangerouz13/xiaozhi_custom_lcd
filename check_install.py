@@ -4,10 +4,14 @@
 import argparse, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 KEY_LINES = {
-    "main/audio/engines/afe_audio_engine.cc": ["agc_mode = AFE_AGC_MODE_WEBRTC"],
-    "main/audio/codecs/es8311_audio_codec.cc": ["0xD7", "0xCB"],
+    "main/audio/engines/afe_audio_engine.cc": ["AFE config:", "mic raw:", "MicTuning::Get", "RecreateAfe"],
+    "main/audio/engines/afe_audio_engine.h": ["afe_reload_pending_", "CreateAfeInstance", "RecreateAfe"],
+    "main/audio/mic_tuning.cc": ["namespace MicTuning", "MicTuningConfig Clamp(", "void Save(", "MicTuningConfig Get(", "void RequestAfeReload(", "void PublishMetrics("],
+    "main/audio/mic_tuning.h": ["struct MicTuningConfig", "struct MicMetricsSnapshot", "namespace MicTuning"],
+    "main/audio/codecs/es8311_audio_codec.cc": ["MicTuning::BoostRegValue", "ApplyMicTuning", "SetInputGain"],
+    "main/audio/codecs/es8311_audio_codec.h": ["SetInputGain", "ApplyMicTuning"],
     "main/boards/freenove-esp32s3-display-2.8-lcd/freenove-esp32s3-display-2.8-lcd.cc": ["FaceLcdDisplay", "IpCamera", "InitializeFaceStack", "SetOutputVolume", "system brightness restored", "LcdUiSleepTouchWake", "LcdUiTouchWasWake"],
-    "main/CMakeLists.txt": ["face/face_engine.cc", '"face" "boards/common"', "esp_http_server", "face/skill_launcher.cc", "face/wave_cover.cc", "face/music_menu.cc"],
+    "main/CMakeLists.txt": ["audio/mic_tuning.cc", "face/face_engine.cc", '"face" "boards/common"', "esp_http_server", "face/skill_launcher.cc", "face/wave_cover.cc", "face/music_menu.cc"],
     "main/face/radio_player.cc": ["RequestIdleForLocalMedia", "waiting for idle", "stream read failed"],
     "main/face/face_engine.h": ["class FaceEngine", "class FaceLcdDisplay"],
     "main/face/face_engine.cc": ["esp_lvgl_port.h", "SetChatMessage", "Включаю", "LcdUiWaveTitleCandidate", "LcdUiApplyBacklight"],
@@ -17,7 +21,7 @@ KEY_LINES = {
     "main/face/wave_cover.h": ["WaveCoverRequest", "WaveCoverTake", "WaveCoverCancel"],
     "main/face/music_menu.cc": ["MusicMenuRequestTracks", "MusicMenuRequestCategories", "MusicMenuTake", "X-Key"],
     "main/face/music_menu.h": ["MusicMenuResult", "MusicMenuRequestTracks", "MusicMenuTake"],
-    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost", "/api/brightness", "ApiBrightnessSet", "FaceWebBrightnessApply", "/api/ui/city/add", "/api/ui/city/del", "/api/ui/city/current", "/api/ui/sleep", "ApiUiSleep", "data-t=\"weather\"", "data-t=\"touch\"", "data-t=\"eq\""],
+    "main/face/face_web.cc": ["/api/volume", "/api/ui/wall", "/api/ui/weather", "/api/ui/page", "/api/ui/skill", "/api/nowplaying", "ApiNowPlayingPost", "/api/brightness", "ApiBrightnessSet", "FaceWebBrightnessApply", "/api/ui/city/add", "/api/ui/city/del", "/api/ui/city/current", "/api/ui/sleep", "ApiUiSleep", "data-t=\"weather\"", "data-t=\"touch\"", "data-t=\"eq\"", "data-t=\"mic\"", "id=\"t-mic\"", "/api/mic", "ApiMicGet", "ApiMicSet", "buildMic", "micMetrics"],
     "main/face/weather.cc": ["AddCity", "DeleteCity", "kMaxCities", "SaveCitiesLocked", "HttpGetOnce", "dns %s -> %s"],
     "main/face/weather.h": ["std::vector<std::string> GetCities()", "kMaxCities"],
     "main/application.h": ["void SendSkillText(const std::string& text);"],

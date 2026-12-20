@@ -2,6 +2,14 @@
 
 ## 2026-12-20
 
+### Микрофон: диагностика уровня сигнала и runtime-настройка PGA/ADC boost/AGC
+- Новый модуль `main/audio/mic_tuning.h/.cc`: настройки микрофона в NVS (namespace `mic`: `pga`, `boost`, `agc`, `agc_mode`, `agc_gain`, `agc_target`), clamp (PGA 0..42 шагом 6 дБ, boost 0/+6/+12 дБ) и последний снимок метрик уровня.
+- `afe_audio_engine.cc/.h`: метрики ~2 с — peak/RMS dBFS и доля клиппинга (`|x| ≥ 32000`) для сырого PCM в `Feed()` (до AFE) и обработанного сигнала в `ProcessingTask()` (после AFE), VAD; лог `mic raw: ... | afe: ... | vad=N`; при создании AFE лог `AFE config: input=... PGA=... ADC_boost=... AGC=...`. AGC берётся из `MicTuning`, а не из жёстких констант.
+- Live-пересоздание AFE при смене AGC: `MicTuning::RequestAfeReload()` → флаг `afe_reload_pending_` → `RecreateAfe()` в `ProcessingTask` (под `input_buffer_mutex_`, с повторным применением WakeNet/AEC, `reset_buffer` и `control_generation_++`).
+- `es8311_audio_codec.cc/.h`: PGA (`esp_codec_dev_set_in_gain`) и ADC boost (регистр `0x17`: `0xBF/0xCB/0xD7`) из `MicTuning`; новые `SetInputGain(float)` и `ApplyMicTuning()` для применения на лету из веба.
+- Веб-интерфейс `face_web.cc`: вкладка «Микрофон» (выбор PGA 0..42, boost 0/+6/+12, тумблер и режим AGC, target/compression), кнопки «Применить»/«Сброс», живой блок уровня сигнала; API `GET/POST /api/mic` (частичное обновление полей; PGA/boost применяются сразу, смена AGC пересоздаёт AFE).
+- `CMakeLists.txt`: добавлен источник `audio/mic_tuning.cc`; `check_install.py` — маркеры новых файлов, `/api/mic`, вкладки «Микрофон», логов `AFE config:`/`mic raw:`.
+
 ### Локальное радио (экран / веб-страница): звук при активной голосовой сессии и переподключение потока
 - `radio_player.cc`: причина «радио запускается, но не звучит/обрывается» — `EmitPcm` писал в кодек только в `kDeviceStateIdle`, а если устройство после ответа ассистента оставалось в `Listening` (авто-режим) или в `Speaking`, кадры молча выбрасывались (при этом поток доходил до обрыва и задача завершалась).
 - При старте радио из экрана/веба (`Play`, `PlayUrl`) активная сессия корректно завершается и устройство уходит в `Idle`: `StopListening()` (серверу уходит `listen/stop`), для `Speaking` — `AbortSpeaking` + сброс декодера, для `Connecting` — прямой переход в `Idle` (`RequestIdleForLocalMedia`).

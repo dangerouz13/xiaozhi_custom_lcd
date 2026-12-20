@@ -15,6 +15,8 @@
 #include <wifi_manager.h>
 #include <board.h>
 #include "audio_codec.h"
+#include "codecs/es8311_audio_codec.h"
+#include "mic_tuning.h"
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_http_server.h>
@@ -70,6 +72,7 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
 <button class="tab-btn" data-t="weather">Погода</button>
 <button class="tab-btn" data-t="touch">Touch</button>
 <button class="tab-btn" data-t="eq">Эквалайзер</button>
+<button class="tab-btn" data-t="mic">Микрофон</button>
 <button class="tab-btn" data-t="set">Настройки</button>
 </nav></header>
 <main>
@@ -203,6 +206,39 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
       <button class="go" id="eqReset" style="margin-left:8px">Сброс</button></div>
   </div>
 </section>
+<section id="t-mic">
+  <div class="card"><h2>Микрофон (ES8311 + AFE)</h2>
+    <div class="row"><span style="min-width:190px">PGA ES8311 (аналог. усиление)</span>
+      <select id="micPga">
+        <option value="0">0 дБ</option><option value="6">6 дБ</option><option value="12">12 дБ</option>
+        <option value="18">18 дБ</option><option value="24">24 дБ</option><option value="30">30 дБ</option>
+        <option value="36">36 дБ</option><option value="42">42 дБ</option>
+      </select></div>
+    <div class="row"><span style="min-width:190px">Цифровой буст ADC</span>
+      <select id="micBoost">
+        <option value="0">0 дБ</option><option value="6">+6 дБ</option><option value="12">+12 дБ</option>
+      </select></div>
+    <div class="row"><label class="swl"><div class="sw on" id="micAgc"></div>AGC (автоусиление AFE)</label></div>
+    <div class="row"><span style="min-width:190px">Режим AGC</span>
+      <select id="micAgcMode">
+        <option value="0">WebRTC</option><option value="1">WakeNet</option>
+      </select></div>
+    <div class="row"><label class="swl" style="min-width:280px">Целевой уровень AGC
+      <input type="range" id="micTarget" min="0" max="20" step="1" value="3" style="flex:1">
+      <span id="micTargetv" style="width:64px;display:inline-block;text-align:right">-3 дБFS</span></label></div>
+    <div class="row"><label class="swl" style="min-width:280px">Сжатие AGC
+      <input type="range" id="micGain" min="0" max="30" step="1" value="12" style="flex:1">
+      <span id="micGainv" style="width:64px;display:inline-block;text-align:right">12 дБ</span></label></div>
+    <div class="row"><button class="go" id="micApply">Применить</button>
+      <button class="opt" id="micReset">Сброс</button></div>
+    <div style="color:var(--mut);font-size:13px;margin-top:4px">PGA и буст применяются сразу (сохраняются в NVS); смена AGC пересоздаёт AFE на лету. Повышайте усиление, пока raw rms не станет около -35…-25 дБ, а clip — 0%.</div>
+    <div id="micMsg" style="font-size:13px;color:var(--mut);margin-top:4px"></div>
+  </div>
+  <div class="card"><h2>Уровень сигнала</h2>
+    <div id="micMetrics" style="font-size:13px;color:var(--mut)">Метрик пока нет.</div>
+    <div style="color:var(--mut);font-size:13px;margin-top:4px">Обновляется каждые ~2 с, пока идёт запись (сессия/пробуждение). raw — до AFE, afe — после обработки.</div>
+  </div>
+</section>
 <section id="t-set">
   <div class="card"><h2>Режимы</h2>
     <label class="swl"><div class="sw on" id="swEnabled"></div>Движок глаз включён</label>
@@ -324,7 +360,8 @@ document.getElementById('stAdd').onclick=()=>{
 document.querySelectorAll('.tab-btn').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.tab-btn').forEach(x=>x.classList.remove('on'));b.classList.add('on');
   document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
-  document.getElementById('t-'+b.dataset.t).classList.add('on');});
+  document.getElementById('t-'+b.dataset.t).classList.add('on');
+  if(b.dataset.t==='mic')buildMic();});
 document.getElementById('hexGo').onclick=()=>{
   const hex=document.getElementById('hexIn').value.trim();
   j('/api/eyes/color',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hex})}).then(load)};
@@ -491,7 +528,54 @@ document.getElementById('eqReset').onclick=()=>{
     body:JSON.stringify({low:0,mid:0,high:0})}).then(buildScreen);
 };
 
-load();buildLists();buildRadio();buildScreen();
+function micShow(c){
+  if(!c||c.error)return;
+  document.getElementById('micPga').value=c.pga_db;
+  document.getElementById('micBoost').value=c.boost_db;
+  document.getElementById('micAgc').classList.toggle('on',!!c.agc);
+  document.getElementById('micAgcMode').value=c.agc_mode;
+  document.getElementById('micTarget').value=c.agc_target_dbfs;
+  document.getElementById('micTargetv').textContent='-'+c.agc_target_dbfs+' дБFS';
+  document.getElementById('micGain').value=c.agc_gain_db;
+  document.getElementById('micGainv').textContent=c.agc_gain_db+' дБ';
+}
+function micMetricsShow(m){
+  const e=document.getElementById('micMetrics');
+  if(!m||!m.updated_ms){e.textContent='Метрик пока нет — запустите голосовую сессию или кнопку скилла.';return;}
+  const vad=(m.vad===1?'речь':(m.vad===0?'тишина':'нет данных'));
+  e.textContent='raw: peak '+m.raw_peak_db.toFixed(1)+' дБ, rms '+m.raw_rms_db.toFixed(1)+' дБ, clip '+m.raw_clip_pct.toFixed(2)+'% · '+
+    'AFE: peak '+m.afe_peak_db.toFixed(1)+' дБ, rms '+m.afe_rms_db.toFixed(1)+' дБ, clip '+m.afe_clip_pct.toFixed(2)+'% · VAD: '+vad;
+}
+function buildMic(){j('/api/mic').then(c=>{micShow(c);micMetricsShow(c.metrics);});}
+document.getElementById('micTarget').oninput=()=>{document.getElementById('micTargetv').textContent='-'+document.getElementById('micTarget').value+' дБFS';};
+document.getElementById('micGain').oninput=()=>{document.getElementById('micGainv').textContent=document.getElementById('micGain').value+' дБ';};
+document.getElementById('micAgc').onclick=()=>document.getElementById('micAgc').classList.toggle('on');
+function micForm(){
+  return {pga_db:parseInt(document.getElementById('micPga').value,10),
+    boost_db:parseInt(document.getElementById('micBoost').value,10),
+    agc:document.getElementById('micAgc').classList.contains('on'),
+    agc_mode:parseInt(document.getElementById('micAgcMode').value,10),
+    agc_gain_db:parseInt(document.getElementById('micGain').value,10),
+    agc_target_dbfs:parseInt(document.getElementById('micTarget').value,10)};
+}
+document.getElementById('micApply').onclick=()=>{
+  postJson('/api/mic',micForm()).then(r=>{
+    micShow(r);micMetricsShow(r.metrics);
+    document.getElementById('micMsg').textContent=r.error?('Ошибка: '+r.error):'Применено и сохранено';
+  });
+};
+document.getElementById('micReset').onclick=()=>{
+  postJson('/api/mic',{pga_db:30,boost_db:12,agc:true,agc_mode:0,agc_gain_db:12,agc_target_dbfs:3}).then(r=>{
+    micShow(r);micMetricsShow(r.metrics);
+    document.getElementById('micMsg').textContent=r.error?('Ошибка: '+r.error):'Сброшено на значения по умолчанию';
+  });
+};
+setInterval(()=>{
+  const sec=document.getElementById('t-mic');
+  if(!sec||!sec.classList.contains('on'))return;
+  j('/api/mic').then(c=>{if(c&&!c.error)micMetricsShow(c.metrics);});
+},1500);
+load();buildLists();buildRadio();buildScreen();buildMic();
 </script></body></html>)HTML";
 
 // Запятая добавляется только если есть дополнительные поля. Раньше она
@@ -1287,6 +1371,73 @@ esp_err_t ApiMusicScan(httpd_req_t* req) {
     return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"SD не смонтирована\"}");
 }
 
+// ---------------- микрофон: настройки PGA/ADC boost/AGC и метрики ----------------
+// GET /api/mic — текущие настройки (NVS «mic») + последний снимок уровня сигнала.
+// POST /api/mic — частичное обновление {pga_db, boost_db, agc, agc_mode,
+// agc_gain_db, agc_target_dbfs}; PGA/boost применяются к ES8311 сразу,
+// смена AGC-полей пересоздаёт AFE в AfeAudioEngine::ProcessingTask.
+std::string MicStatusJson() {
+    MicTuningConfig c = MicTuning::Get();
+    MicMetricsSnapshot m = MicTuning::GetMetrics();
+    std::string out(768, '\0');
+    int n = snprintf(&out[0], out.size(),
+        "{\"ok\":true,\"pga_db\":%d,\"boost_db\":%d,\"agc\":%s,\"agc_mode\":%d,"
+        "\"agc_gain_db\":%d,\"agc_target_dbfs\":%d,"
+        "\"metrics\":{\"raw_peak_db\":%.1f,\"raw_rms_db\":%.1f,\"raw_clip_pct\":%.2f,"
+        "\"afe_peak_db\":%.1f,\"afe_rms_db\":%.1f,\"afe_clip_pct\":%.2f,"
+        "\"vad\":%d,\"updated_ms\":%u}}",
+        c.pga_db, c.boost_db, c.agc ? "true" : "false", c.agc_mode,
+        c.agc_gain_db, c.agc_target_dbfs,
+        (double)m.raw_peak_db, (double)m.raw_rms_db, (double)m.raw_clip_pct,
+        (double)m.afe_peak_db, (double)m.afe_rms_db, (double)m.afe_clip_pct,
+        m.vad, (unsigned)m.updated_ms);
+    if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
+    out.resize((size_t)n);
+    return out;
+}
+
+esp_err_t ApiMicGet(httpd_req_t* req) {
+    return SendJson(req, MicStatusJson());
+}
+
+esp_err_t ApiMicSet(httpd_req_t* req) {
+    char buf[256];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("bad json"));
+    }
+    MicTuningConfig old_cfg = MicTuning::Get();
+    MicTuningConfig cfg = old_cfg;
+    const cJSON* it = nullptr;
+    if ((it = cJSON_GetObjectItem(root, "pga_db")) != nullptr) cfg.pga_db = it->valueint;
+    if ((it = cJSON_GetObjectItem(root, "boost_db")) != nullptr) cfg.boost_db = it->valueint;
+    if ((it = cJSON_GetObjectItem(root, "agc")) != nullptr) {
+        cfg.agc = cJSON_IsBool(it) ? cJSON_IsTrue(it) : it->valueint != 0;
+    }
+    if ((it = cJSON_GetObjectItem(root, "agc_mode")) != nullptr) cfg.agc_mode = it->valueint;
+    if ((it = cJSON_GetObjectItem(root, "agc_gain_db")) != nullptr) cfg.agc_gain_db = it->valueint;
+    if ((it = cJSON_GetObjectItem(root, "agc_target_dbfs")) != nullptr) {
+        cfg.agc_target_dbfs = it->valueint;
+    }
+    cJSON_Delete(root);
+
+    cfg = MicTuning::Clamp(cfg);
+    MicTuning::Save(cfg);
+    bool agc_changed = cfg.agc != old_cfg.agc || cfg.agc_mode != old_cfg.agc_mode ||
+                       cfg.agc_gain_db != old_cfg.agc_gain_db ||
+                       cfg.agc_target_dbfs != old_cfg.agc_target_dbfs;
+    // -fno-rtti: dynamic_cast недоступен. Плата Freenove 2.8" LCD всегда
+    // использует Es8311AudioCodec, поэтому static_cast безопасен; при замене
+    // кодека в UpdateDeviceState всё равно применятся значения из MicTuning.
+    if (auto* codec = Board::GetInstance().GetAudioCodec()) {
+        static_cast<Es8311AudioCodec*>(codec)->ApplyMicTuning();
+    }
+    if (agc_changed) {
+        MicTuning::RequestAfeReload();
+    }
+    return SendJson(req, MicStatusJson());
+}
+
 // ---------------- «сейчас играет» для серверных навыков ----------------
 // Навык (music/wave/story) шлёт точное название проигрываемого трека:
 //   POST /api/nowplaying  {"text":"Название исполнителя"}
@@ -1354,6 +1505,8 @@ httpd_uri_t gUris[] = {
     {"/api/music", HTTP_GET, ApiMusicStatus, nullptr},
     {"/api/music/scan", HTTP_POST, ApiMusicScan, nullptr},
     {"/api/music/eq", HTTP_POST, ApiMusicEq, nullptr},
+    {"/api/mic", HTTP_GET, ApiMicGet, nullptr},
+    {"/api/mic", HTTP_POST, ApiMicSet, nullptr},
     {"/api/tracks", HTTP_GET, ApiTracksStatus, nullptr},
     {"/api/tracks/add", HTTP_POST, ApiTracksAdd, nullptr},
     {"/api/tracks/del", HTTP_POST, ApiTracksDel, nullptr},
