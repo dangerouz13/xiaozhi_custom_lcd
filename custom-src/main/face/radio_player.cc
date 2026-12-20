@@ -33,7 +33,7 @@
 
 namespace {
 
-constexpr int kHttpTimeoutMs = 10000;
+constexpr int kHttpTimeoutMs = 5000;
 constexpr size_t kChunkSize = 4096;        // чтение из HTTP (крупнее — меньше пауз)
 constexpr size_t kInBufLimit = 49152;      // предохранитель входного буфера
 constexpr uint32_t kRadioTaskStack = 20480;
@@ -62,6 +62,31 @@ bool SniffIsAac(const uint8_t* d, size_t n, const std::string& url) {
         return (d[1] & 0x06) == 0;  // слой 0 — ADTS, у MP3 слой не нулевой
     }
     return IsAacUrl(url);
+}
+
+// Локальное радио пишет звук в кодек только в kDeviceStateIdle. Если в этот
+// момент идёт голосовая сессия (Listening после авто-ответа или Speaking),
+// EmitPcm раньше молча выбрасывал все кадры — радио «запускалось» без звука.
+// При старте радио из экрана/веб-страницы аккуратно завершаем сессию: listen
+// stop сообщаем серверу, речь ассистента прерываем, декодер сбрасываем.
+void RequestIdleForLocalMedia() {
+    auto& app = Application::GetInstance();
+    DeviceState st = app.GetDeviceState();
+    if (st == kDeviceStateIdle) return;
+    ESP_LOGI(TAG, "request idle for local media (state=%d)", (int)st);
+    app.Schedule([]() {
+        auto& a = Application::GetInstance();
+        DeviceState s = a.GetDeviceState();
+        if (s == kDeviceStateListening) {
+            a.StopListening();  // sends listen/stop, then state -> idle
+        } else if (s == kDeviceStateSpeaking) {
+            a.AbortSpeaking(kAbortReasonNone);
+            a.GetAudioService().ResetDecoder();
+            a.SetDeviceState(kDeviceStateIdle);
+        } else if (s == kDeviceStateConnecting) {
+            a.SetDeviceState(kDeviceStateIdle);
+        }
+    });
 }
 
 }  // namespace
@@ -144,9 +169,15 @@ bool RadioPlayer::Play(int index) {
     if (playing_.load() && (int)current_index_.load() == index && task_ != nullptr) return true;
 
     StopAndWait();
+    RequestIdleForLocalMedia();
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Станция — не oneshot-трек: не тащим хвосты прошлого PlayUrl
+        // (иначе после веб-трека следующий Play играл бы его же и глох по EOF).
+        pending_url_.clear();
+        pending_name_.clear();
+        oneshot_ = false;
         pending_index_ = index;
         want_stop_ = false;
         playing_ = true;
@@ -170,6 +201,7 @@ bool RadioPlayer::Play(int index) {
 bool RadioPlayer::PlayUrl(const std::string& url, const std::string& name, bool oneshot) {
     SdMusic::GetInstance().Stop();  // радио/трек и музыка с SD не играют одновременно
     StopAndWait();
+    RequestIdleForLocalMedia();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         pending_url_ = url;
@@ -286,8 +318,18 @@ void RadioPlayer::CloseResampler() {
 bool RadioPlayer::EmitPcm(const uint8_t* pcm, int bytes, int channels, int sample_rate) {
     if (pcm == nullptr || bytes <= 0) return false;
     if (want_stop_.load()) return false;
-    // во время диалога звук радиоприёмника не пишем
-    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return true;
+    // Во время диалога (wake word, TTS, слушание) локальный звук не пишем в
+    // кодек, но и не выбрасываем кадры молча: как SD-музыка, ждём Idle.
+    // Иначе радио «играет» без звука и соединение живёт до обрыва потока.
+    auto& app = Application::GetInstance();
+    if (app.GetDeviceState() != kDeviceStateIdle) {
+        ESP_LOGI(TAG, "waiting for idle (state=%d)", (int)app.GetDeviceState());
+        while (!want_stop_.load() &&
+               app.GetDeviceState() != kDeviceStateIdle) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (want_stop_.load()) return false;
+    }
     auto codec = Board::GetInstance().GetAudioCodec();
     if (codec == nullptr) return false;
 
@@ -466,9 +508,15 @@ void RadioPlayer::PlayerTask() {
             // читаем из сети только когда буфер просел — так он держит запас
             if (in_buf.size() < kLowMarkBytes) {
                 auto r = http->Read((char*)chunk.data(), chunk.size());
-                if (!r) break;
+                if (!r) {
+                    ESP_LOGW(TAG, "stream read failed (want_stop=%d, in_buf=%d)",
+                             (int)want_stop_.load(), (int)in_buf.size());
+                    break;
+                }
                 int n = *r;
                 if (n <= 0) {
+                    ESP_LOGW(TAG, "stream ended by peer (oneshot=%d, in_buf=%d)",
+                             (int)oneshot_.load(), (int)in_buf.size());
                     // конец потока: для трека (oneshot) — стоп, для радио — переподключение
                     if (oneshot_.load()) want_stop_ = true;
                     break;
@@ -513,6 +561,10 @@ void RadioPlayer::PlayerTask() {
                         if (esp_audio_simple_dec_get_info(dec, &info) == ESP_AUDIO_ERR_OK) {
                             info_ok = true;
                             CreateResampler(info.sample_rate);
+                            ESP_LOGI(TAG, "decoded: sr=%d ch=%d vol=%d state=%d",
+                                     (int)info.sample_rate, (int)info.channel,
+                                     (int)volume_.load(),
+                                     (int)Application::GetInstance().GetDeviceState());
                         }
                     }
                     EmitPcm(out_buf.data(), (int)out_frame.decoded_size,

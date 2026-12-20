@@ -166,7 +166,6 @@ private:
     uint32_t eye_argb_ = 0;
 
     bool night_on_ = false;
-    uint8_t prev_brightness_ = 100;
     bool media_playing_ = false;
     bool headphones_on_ = false;
     bool on_white_ = false;

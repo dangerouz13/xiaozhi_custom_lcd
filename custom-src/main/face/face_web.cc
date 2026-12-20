@@ -67,6 +67,9 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
 <button class="tab-btn" data-t="cam">Камера</button>
 <button class="tab-btn" data-t="radio">Радио</button>
 <button class="tab-btn" data-t="screen">Экран</button>
+<button class="tab-btn" data-t="weather">Погода</button>
+<button class="tab-btn" data-t="touch">Touch</button>
+<button class="tab-btn" data-t="eq">Эквалайзер</button>
 <button class="tab-btn" data-t="set">Настройки</button>
 </nav></header>
 <main>
@@ -117,7 +120,7 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
   </div>
 </section>
 <section id="t-screen">
-  <div class="card"><h2>Громкость</h2>
+  <div class="card"><h2>Громкость и экран</h2>
     <div class="row"><button class="go" id="sysVolDown">−10%</button>
       <span id="sysVolVal" style="min-width:56px;text-align:center">70%</span>
       <button class="go" id="sysVolUp">+10%</button>
@@ -126,8 +129,31 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
     <div class="row"><span style="min-width:150px">Яркость экрана</span>
       <input type="range" id="scrBrightIn" min="0" max="100" step="5" value="100" style="flex:1">
       <span id="scrBrightVal" style="min-width:56px;text-align:center">100%</span></div>
+    <div class="row"><span style="min-width:150px">Отключение экрана</span>
+      <input type="range" id="scrSleepIn" min="0" max="120" step="1" value="0" style="flex:1">
+      <span id="scrSleepVal" style="min-width:88px;text-align:center">выключено</span></div>
+    <div class="row" style="color:var(--mut);font-size:13px">При отключении показывается заставка «часы и погода» на чёрном фоне. Касание или голосовая команда будят обычный экран. 0 — не отключать.</div>
   </div>
-  <div class="card"><h2>Экран и погода</h2>
+  <div class="card"><h2>Оформление</h2>
+    <div class="row" style="color:var(--mut);font-size:13px">Фон страниц:</div>
+    <div id="bgBtns" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Что показывать на первом экране:</div>
+    <div class="row"><button class="opt" id="faceEyes">Глаза</button>
+      <button class="opt" id="faceWeather">Анимированная погода</button></div>
+    <div class="row"><button class="opt" id="wallOn">Заставка (фон-градиент)</button></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Страницы (что листается свайпом):</div>
+    <div class="row" id="pageBtns"></div>
+    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Кнопки на экране «Скиллы»:</div>
+    <div class="row" id="skillBtns"></div>
+    <div class="row"><label class="swl" style="min-width:250px">Позиция глаз
+      X <input type="number" id="eyeX" min="0" max="160" style="width:60px">
+      Y <input type="number" id="eyeY" min="0" max="86" style="width:60px">
+      <button class="go" id="eyeSet">ОК</button>
+      <button class="opt" id="eyeCenter">Глаза в центр</button></label></div>
+  </div>
+</section>
+<section id="t-weather">
+  <div class="card"><h2>Погода</h2>
     <div class="row"><label class="swl" style="min-width:280px">Город
       <input type="text" id="wCity" placeholder="Краснодар">
       <button class="go" id="wAdd">Добавить</button>
@@ -136,20 +162,12 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
     <div id="wCities"></div>
     <div id="wInfo" style="font-size:13px;color:var(--mut);margin:4px 0"></div>
     <div id="wMsg" style="font-size:13px;color:var(--mut);margin:2px 0"></div>
-    <div class="row" style="color:var(--mut);font-size:13px">Фон страниц (заставка):</div>
-    <div id="bgBtns" style="display:flex;gap:6px;flex-wrap:wrap;margin:6px 0"></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Что показывать на первом экране:</div>
-    <div class="row"><button class="opt" id="faceEyes">Глаза</button>
-      <button class="opt" id="faceWeather">Анимированная погода</button></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Элементы экрана:</div>
-    <div class="row"><button class="opt" id="wallOn">Заставка (фон-градиент)</button>
-      <button class="opt" id="wthrOn">Карточка погоды на экране глаз</button></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Страницы (что листается свайпом):</div>
-    <div class="row" id="pageBtns"></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Кнопки на экране «Скиллы»:</div>
-    <div class="row" id="skillBtns"></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Калибровка тача
-      (если тап попадает мимо — подвиньте точку касания):</div>
+    <div class="row"><button class="opt" id="wthrOn">Карточка погоды на экране глаз</button></div>
+  </div>
+</section>
+<section id="t-touch">
+  <div class="card"><h2>Калибровка тача</h2>
+    <div class="row" style="color:var(--mut);font-size:13px">Если тап попадает мимо — подвиньте точку касания:</div>
     <div class="row"><label class="swl" style="min-width:280px">Смещение X
       <input type="range" id="calDx" min="-80" max="80" step="1" value="0">
       <span id="calDxv" style="width:40px;display:inline-block;text-align:right">0</span></label></div>
@@ -163,14 +181,15 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
       <button class="opt" id="calReset">Сброс</button>
       <button class="opt" id="calAuto">Автокалибровка</button></div>
     <div id="calMsg" style="font-size:13px;color:var(--mut);margin-top:4px"></div>
-    <div class="row"><label class="swl" style="min-width:250px">Позиция глаз
-      X <input type="number" id="eyeX" min="0" max="160" style="width:60px">
-      Y <input type="number" id="eyeY" min="0" max="86" style="width:60px">
-      <button class="go" id="eyeSet">ОК</button>
-      <button class="opt" id="eyeCenter">Глаза в центр</button></div>
+  </div>
+</section>
+<section id="t-eq">
+  <div class="card"><h2>Музыка с SD-карты</h2>
     <div id="musicInfo" style="font-size:13px;color:var(--mut);margin-top:4px"></div>
     <div class="row"><button class="go" id="musScan">Пересканировать SD</button></div>
-    <div class="row" style="color:var(--mut);font-size:13px;margin-top:6px">Эквалайзер музыки (влияет на треки с SD-карты):</div>
+  </div>
+  <div class="card"><h2>Эквалайзер музыки</h2>
+    <div class="row" style="color:var(--mut);font-size:13px">Влияет на треки с SD-карты:</div>
     <div class="row"><label class="swl" style="min-width:280px">Низ
       <input type="range" id="eq0" min="-12" max="12" step="1" value="0">
       <span id="eq0v" style="width:44px;display:inline-block;text-align:right">0 дБ</span></label></div>
@@ -276,6 +295,11 @@ document.getElementById('sysVolDown').onclick=()=>sysVolStep(-10);
 document.getElementById('sysVolUp').onclick=()=>sysVolStep(10);
 document.getElementById('sysVolIn').onchange=()=>sysVol(parseInt(document.getElementById('sysVolIn').value,10));
 document.getElementById('scrBrightIn').onchange=()=>scrBright(parseInt(document.getElementById('scrBrightIn').value,10));
+document.getElementById('scrSleepIn').oninput=()=>{
+  const v=parseInt(document.getElementById('scrSleepIn').value,10);
+  document.getElementById('scrSleepVal').textContent=(v>0?(v+' мин'):'выключено');
+};
+document.getElementById('scrSleepIn').onchange=()=>scrSleep(parseInt(document.getElementById('scrSleepIn').value,10));
 document.getElementById('calDx').oninput=()=>{document.getElementById('calDxv').textContent=document.getElementById('calDx').value};
 document.getElementById('calDy').oninput=()=>{document.getElementById('calDyv').textContent=document.getElementById('calDy').value};
 document.getElementById('calApply').onclick=()=>{
@@ -331,9 +355,17 @@ function scrBright(v){postJson('/api/brightness',{value:v}).then(scrBrightReload
 function scrBrightShow(v){if(v==null)v=100;document.getElementById('scrBrightVal').textContent=v+'%';document.getElementById('scrBrightIn').value=v}
 function scrBrightReload(r){if(r&&r.error)return;scrBrightShow(r&&r.value!=null?r.value:st_bright_cache)}
 let st_bright_cache=100;
+function scrSleepShow(v){
+  if(v==null)v=0;
+  document.getElementById('scrSleepIn').value=v;
+  document.getElementById('scrSleepVal').textContent=(v>0?(v+' мин'):'выключено');
+}
+function scrSleep(v){postJson('/api/ui/sleep',{minutes:v}).then(scrSleepReload)}
+function scrSleepReload(r){if(r&&r.error)return;if(r&&r.minutes!=null)scrSleepShow(r.minutes)}
 function applyScreenCfg(r){
   st_vol_cache=(r.volume==null)?70:r.volume; sysVolShow(st_vol_cache);
   st_bright_cache=(r.brightness==null)?100:r.brightness; scrBrightShow(st_bright_cache);
+  scrSleepShow(r.sleep_min==null?0:r.sleep_min);
   document.getElementById('wallOn').classList.toggle('on',r.wall_on!==false);
   document.getElementById('wthrOn').classList.toggle('on',r.weather_on!==false);
   const pb=document.getElementById('pageBtns');
@@ -1000,7 +1032,8 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         "\"tmin\":%.1f,\"tmax\":%.1f,\"desc\":\"%s\"},"
         "\"music\":{\"mounted\":%s,\"count\":%d,\"playing\":%s,\"index\":%d,\"title\":%s,\"eq\":[%d,%d,%d]},"
         "\"radio\":{\"playing\":%s,\"current\":%d},"
-        "\"volume\":%d,\"brightness\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s]}",
+        "\"volume\":%d,\"brightness\":%d,\"wall_on\":%s,\"weather_on\":%s,\"pages\":[%s],\"skills\":[%s],"
+        "\"sleep_min\":%d}",
         city_js.c_str(), cities.c_str(), cities_ok.c_str(), cur_index, ui.GetBackground(), ex, ey,
         FaceEngine::GetInstance().IsSuppressed() ? "true" : "false",
         tdx, tdy, tfx ? "true" : "false", tfy ? "true" : "false",
@@ -1011,7 +1044,8 @@ esp_err_t ApiUiStatus(httpd_req_t* req) {
         title_js.c_str(), m.Eq(0), m.Eq(1), m.Eq(2),
         r.IsPlaying() ? "true" : "false", r.CurrentIndex(),
         SysVolumeGet(), FaceWebBrightnessGet(), ui.IsWallOn() ? "true" : "false",
-        ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str());
+        ui.IsWeatherOn() ? "true" : "false", pages.c_str(), skills.c_str(),
+        ui.GetSleepMinutes());
     if (n < 0) n = 0; else if ((size_t)n >= out.size()) n = (int)out.size() - 1;
     out.resize((size_t)n);
     return SendJson(req, out);
@@ -1130,6 +1164,26 @@ esp_err_t ApiUiWeather(httpd_req_t* req) {
     LcdUI::GetInstance().SetWeatherOn(v);
     lvgl_port_unlock();
     return SendJson(req, JsonOk());
+}
+
+// Сонный режим: минуты бездействия до отключения подсветки (0 — выключено)
+esp_err_t ApiUiSleep(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
+    int minutes = BodyInt(root, "minutes", -1);
+    cJSON_Delete(root);
+    if (minutes < 0) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return SendJson(req, JsonErr("нужно число minutes"));
+    }
+    lvgl_port_lock(3000);
+    LcdUI::GetInstance().SetSleepMinutes(minutes);
+    int saved = LcdUI::GetInstance().GetSleepMinutes();
+    lvgl_port_unlock();
+    char out[64];
+    snprintf(out, sizeof(out), "{\"ok\":true,\"minutes\":%d}", saved);
+    return SendJson(req, out);
 }
 
 // Видимость страницы (глаза/радио/музыка/скиллы). Последнюю видимую не глушим.
@@ -1314,6 +1368,7 @@ httpd_uri_t gUris[] = {
     {"/api/brightness", HTTP_POST, ApiBrightnessSet, nullptr},
     {"/api/ui/wall", HTTP_POST, ApiUiWall, nullptr},
     {"/api/ui/weather", HTTP_POST, ApiUiWeather, nullptr},
+    {"/api/ui/sleep", HTTP_POST, ApiUiSleep, nullptr},
     {"/api/ui/page", HTTP_POST, ApiUiPage, nullptr},
     {"/api/ui/skill", HTTP_POST, ApiUiSkill, nullptr},
     {"/api/nowplaying", HTTP_POST, ApiNowPlayingPost, nullptr},
@@ -1335,17 +1390,13 @@ int FaceWebBrightnessGet() {
     return v < 0 ? 0 : (v > 100 ? 100 : v);
 }
 
-static int BrightnessHardwareLevel(int v) {
-    return v < 5 ? 5 : v;
-}
-
 int FaceWebBrightnessApply(int value) {
     value = value < 0 ? 0 : (value > 100 ? 100 : value);
     Settings s("ui", true);
     s.SetInt("bright", value);
-    if (auto* bl = Board::GetInstance().GetBacklight()) {
-        bl->SetBrightness((uint8_t)BrightnessHardwareLevel(value));
-    }
+    // Применяет LcdUiApplyBacklight: учитывает сонный режим (экран погашен —
+    // не зажигаем) и ночное приглушение.
+    LcdUiApplyBacklight();
     return value;
 }
 

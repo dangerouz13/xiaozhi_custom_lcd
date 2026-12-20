@@ -6,6 +6,7 @@
 #include "device_state.h"
 #include "application.h"
 #include "face_engine.h"
+#include "face_web.h"  // FaceWebBrightnessGet (яркость из NVS «ui»/«bright»)
 #include <esp_lvgl_port.h>
 #include "radio_player.h"
 #include "sd_music.h"
@@ -63,6 +64,11 @@ static std::atomic<bool> g_wave_wanted{false};
 static std::atomic<bool> g_wave_session{false};
 // Меню «Музыка»: открывается кнопкой «Музыка» на экране скиллов.
 static std::atomic<bool> g_music_menu_wanted{false};
+// Сонный режим экрана: состояние читается из тача/face_engine/веба без LVGL-lock
+static std::atomic<bool> g_sleeping{false};
+static std::atomic<bool> g_wake_pending{false};
+static std::atomic<uint32_t> g_last_activity_ms{0};
+static std::atomic<uint32_t> g_last_wake_ms{0};
 static std::mutex g_wave_mutex;
 static std::string g_wave_title;        // последний заголовок «Артист - Трек»
 static uint32_t g_wave_title_seq = 0;   // менялся — ставим заголовок и обложку
@@ -210,13 +216,66 @@ int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 // ---------------- маркер «тач попал на наш UI» ----------------
 
+static inline uint32_t UiNowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
 static std::atomic<uint32_t> g_last_ui_touch_ms{0};
 
-void LcdUiTouchMark() { g_last_ui_touch_ms.store((uint32_t)(esp_timer_get_time() / 1000)); }
+void LcdUiTouchMark() {
+    uint32_t now = UiNowMs();
+    g_last_ui_touch_ms.store(now);
+    g_last_activity_ms.store(now, std::memory_order_relaxed);
+}
 
 bool LcdUiTouchOnUi() {
-    uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    uint32_t now = UiNowMs();
     return (now - g_last_ui_touch_ms.load()) < 350;
+}
+
+// ---------------- сонный режим экрана ----------------
+
+void LcdUiSleepNoteActivity() {
+    g_last_activity_ms.store(UiNowMs(), std::memory_order_relaxed);
+}
+
+bool LcdUiIsSleeping() { return g_sleeping.load(std::memory_order_relaxed); }
+
+bool LcdUiSleepTouchWake() {
+    if (g_sleeping.load(std::memory_order_relaxed)) {
+        uint32_t now = UiNowMs();
+        // Будим сразу из read_cb (без LVGL-вызовов) — подсветка начинает
+        // разгораться без задержки до тика StateTimerCb.
+        g_sleeping.store(false, std::memory_order_relaxed);
+        g_wake_pending.store(false, std::memory_order_relaxed);
+        g_last_activity_ms.store(now, std::memory_order_relaxed);
+        g_last_ui_touch_ms.store(now);  // TouchTask не должен принять тап-пробуждение за чат
+        g_last_wake_ms.store(now, std::memory_order_relaxed);
+        LcdUiApplyBacklight();
+        ESP_LOGI(TAG, "touch wake");
+        return true;
+    }
+    LcdUiSleepNoteActivity();
+    return false;
+}
+
+bool LcdUiTouchWasWake() {
+    uint32_t w = g_last_wake_ms.load(std::memory_order_relaxed);
+    if (w == 0) return false;
+    return (UiNowMs() - w) < 1000;
+}
+
+void LcdUiApplyBacklight() {
+    auto* bl = Board::GetInstance().GetBacklight();
+    if (bl == nullptr) return;
+    // В «сне» показывается чёрная заставка с часами и погодой — подсветку
+    // не гасим (иначе заставку не видно), яркость обычная/ночная.
+    int v = FaceWebBrightnessGet();
+    int hw = v < 5 ? 5 : v;   // тот же аппаратный минимум, что у /api/brightness
+    if (FaceEngine::GetInstance().IsNightDimming()) {
+        time_t t = time(nullptr);
+        struct tm lt;
+        localtime_r(&t, &lt);
+        if (lt.tm_hour >= 22 || lt.tm_hour < 7) hw = 25;
+    }
+    bl->SetBrightness((uint8_t)hw);
 }
 
 // ---------------- калибровка тача ----------------
@@ -415,9 +474,11 @@ void LcdUI::Start(lv_obj_t* screen, lv_obj_t* emoji_label, lv_obj_t* emoji_image
                             LV_EVENT_CLICKED, nullptr);
     }
 
+    g_last_activity_ms.store(UiNowMs(), std::memory_order_relaxed);
     timer_ = lv_timer_create(TimerCb, 1000, this);
     state_timer_ = lv_timer_create(StateTimerCb, 300, this);
     TimerCb(timer_);  // мгновенное первое обновление
+    SyncClockOverlay();  // заставка «часы + погода» (только когда экран в «сне»)
 }
 
 void LcdUI::BuildTaskbar(lv_obj_t* parent) {
@@ -843,9 +904,10 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     // и всегда поверх глаз.
     weather_card_ = lv_obj_create(tile);
     lv_obj_remove_style_all(weather_card_);
-    // 48 px = две строки (текущая + мин/макс/влажн.) + поля. Третья строка
-    // (город) в карточку не ставим — она упиралась в глаза сверху и резалась.
-    lv_obj_set_size(weather_card_, kW - 24, 48);
+    // 62 px = две строки (текущая + мин/макс/влажн.) шрифтом ~20 px без
+    // обрезки по вертикали + поля. Третья строка (город) в карточку не
+    // ставим — она упиралась в глаза сверху и резалась.
+    lv_obj_set_size(weather_card_, kW - 16, 62);
     // на белых обоях карточка прозрачная и поднята над плашкой ассистента
     // (детали — в ApplyFgPalette); на градиенте — исходные -3 / OPA_60
     lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
@@ -859,7 +921,8 @@ void LcdUI::BuildEyesPage(lv_obj_t* tile) {
     lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
     lv_obj_set_style_text_align(lbl_weather_, LV_TEXT_ALIGN_CENTER, 0);
     lv_label_set_long_mode(lbl_weather_, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(lbl_weather_, kW - 40);
+    lv_obj_set_width(lbl_weather_, kW - 32);
+    lv_obj_set_style_text_line_space(lbl_weather_, -2, 0);
     lv_label_set_text(lbl_weather_, "");
     lv_obj_center(lbl_weather_);
 
@@ -1164,6 +1227,11 @@ void LcdUI::DestroyMusicMenu() {
 
 // Единственный владелец LVGL-объектов меню — StateTimerCb (lock уже взят).
 void LcdUI::RefreshMusicMenu() {
+    // На заставке «часы и погода» меню не показываем (оверлей поверх всего).
+    if (LcdUiIsSleeping()) {
+        if (music_panel_ != nullptr) DestroyMusicMenu();
+        return;
+    }
     const bool want = g_music_menu_wanted.load(std::memory_order_relaxed);
     if (music_panel_ == nullptr) {
         if (want) BuildMusicMenu();
@@ -1358,6 +1426,11 @@ void LcdUI::DestroyWaveOverlay() {
 
 // Единственный владелец LVGL-объектов оверлея — StateTimerCb (lock уже взят).
 void LcdUI::RefreshWave() {
+    // На заставке «часы и погода» оверлей «Волны» не перекрывает экран.
+    if (LcdUiIsSleeping()) {
+        if (wave_panel_ != nullptr) DestroyWaveOverlay();
+        return;
+    }
     const bool want = g_wave_wanted.load(std::memory_order_relaxed);
     if (wave_panel_ == nullptr) {
         if (want) BuildWaveOverlay();
@@ -1518,7 +1591,13 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
             const lv_font_t* copy = UiFontCopy();
             if (copy != nullptr) lv_obj_set_style_text_font(ui->music_panel_, copy, 0);
         }
+        if (ui->clock_panel_ != nullptr) {
+            const lv_font_t* copy = UiFontCopy();
+            if (copy != nullptr) lv_obj_set_style_text_font(ui->clock_panel_, copy, 0);
+        }
     }
+    ui->TickSleep();
+    ui->SyncClockOverlay();
     DeviceState st = Application::GetInstance().GetDeviceState();
     const char* txt = "";
     uint32_t col = 0x2BE864;
@@ -1598,7 +1677,12 @@ void LcdUI::ApplyFgPalette() {
     if (weather_card_ != nullptr) {
         lv_obj_set_style_bg_opa(weather_card_, wall_on_ ? LV_OPA_60 : LV_OPA_TRANSP, 0);
         lv_obj_align(weather_card_, LV_ALIGN_BOTTOM_MID, 0, wall_on_ ? -3 : -19);
-        // после смены палитры сцена перестраивается — держим карточку поверх
+        if (lbl_weather_) {
+            // после смены палитры карточка снова по центру (размер 62 px) —
+            // пересчитаем её позицию, чтобы текст не уезжал за плашку
+            lv_obj_set_style_text_line_space(lbl_weather_, -2, 0);
+            lv_obj_center(lbl_weather_);
+        }
         lv_obj_move_foreground(weather_card_);
         if (lbl_weather_) lv_obj_set_style_text_color(lbl_weather_, Col(FgText()), 0);
     }
@@ -1674,6 +1758,8 @@ void LcdUI::LoadUiPrefs() {
         snprintf(k, sizeof(k), "skill%d", i);
         skill_on_[i] = s.GetBool(k, true);
     }
+    int sm = (int)s.GetInt("sleep", 0);
+    sleep_min_ = sm < 0 ? 0 : (sm > 180 ? 180 : sm);
 }
 
 bool LcdUI::IsWallOn() { LoadUiPrefs(); return wall_on_; }
@@ -1751,6 +1837,187 @@ bool LcdUI::SetSkillOn(int idx, bool on) {
         BuildSkillPage(tiles_[3]);
     }
     return true;
+}
+
+// ---------------- сонный режим (таймаут подсветки) ----------------
+
+int LcdUI::GetSleepMinutes() {
+    LoadUiPrefs();
+    return sleep_min_;
+}
+
+void LcdUI::SetSleepMinutes(int minutes) {
+    LoadUiPrefs();
+    minutes = ClampI(minutes, 0, 180);
+    sleep_min_ = minutes;
+    Settings s("ui", true);
+    s.SetInt("sleep", minutes);
+    g_last_activity_ms.store(UiNowMs(), std::memory_order_relaxed);
+    if (minutes == 0 && g_sleeping.load(std::memory_order_relaxed)) {
+        g_wake_pending.store(true, std::memory_order_relaxed);
+    }
+    ESP_LOGI(TAG, "sleep timeout set: %d min", minutes);
+}
+
+// Вызывается из StateTimerCb (LVGL-поток, каждые 300 мс).
+void LcdUI::TickSleep() {
+    LoadUiPrefs();
+    const uint32_t now = UiNowMs();
+    uint32_t last = g_last_activity_ms.load(std::memory_order_relaxed);
+    if (last == 0) {
+        last = now;
+        g_last_activity_ms.store(now, std::memory_order_relaxed);
+    }
+    // Голосовое взаимодействие (ассистент слушает/говорит) — тоже активность.
+    DeviceState ds = Application::GetInstance().GetDeviceState();
+    if (ds == kDeviceStateListening || ds == kDeviceStateSpeaking ||
+        ds == kDeviceStateConnecting || ds == kDeviceStateActivating ||
+        ds == kDeviceStateUpgrading) {
+        g_last_activity_ms.store(now, std::memory_order_relaxed);
+        last = now;
+        if (g_sleeping.load(std::memory_order_relaxed)) {
+            g_wake_pending.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (g_sleeping.load(std::memory_order_relaxed)) {
+        if (g_wake_pending.exchange(false, std::memory_order_relaxed)) {
+            g_sleeping.store(false, std::memory_order_relaxed);
+            LcdUiApplyBacklight();
+            ESP_LOGI(TAG, "display wake");
+        }
+        return;
+    }
+    g_wake_pending.store(false, std::memory_order_relaxed);
+    if (sleep_min_ > 0 &&
+        (now - last) >= (uint32_t)sleep_min_ * 60000u) {
+        g_sleeping.store(true, std::memory_order_relaxed);
+        LcdUiApplyBacklight();
+        ESP_LOGI(TAG, "display sleep: clock screensaver (%d min idle)", sleep_min_);
+    }
+}
+
+// ---------------- заставка «только часы и погода на чёрном фоне» ----------------
+
+namespace {
+// Крупный шрифт для часов: берём самый крупный из включённых в сборке
+// Montserrat, иначе — шрифт темы (кириллица и цифры).
+const lv_font_t* ClockBigFont() {
+#if LV_FONT_MONTSERRAT_48
+    return &lv_font_montserrat_48;
+#elif LV_FONT_MONTSERRAT_40
+    return &lv_font_montserrat_40;
+#elif LV_FONT_MONTSERRAT_36
+    return &lv_font_montserrat_36;
+#elif LV_FONT_MONTSERRAT_32
+    return &lv_font_montserrat_32;
+#elif LV_FONT_MONTSERRAT_28
+    return &lv_font_montserrat_28;
+#else
+    return nullptr;
+#endif
+}
+
+const lv_font_t* ClockMidFont() {
+#if LV_FONT_MONTSERRAT_28
+    return &lv_font_montserrat_28;
+#else
+    return nullptr;
+#endif
+}
+}  // namespace
+
+void LcdUI::BuildClockOverlay() {
+    if (clock_panel_ != nullptr) return;
+    clock_panel_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(clock_panel_);
+    lv_obj_set_size(clock_panel_, kW, kH);
+    lv_obj_set_pos(clock_panel_, 0, 0);
+    lv_obj_set_style_bg_color(clock_panel_, Col(0x000000), 0);
+    lv_obj_set_style_bg_opa(clock_panel_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(clock_panel_, LV_OBJ_FLAG_CLICKABLE);  // гасим тапы до страниц
+    lv_obj_remove_flag(clock_panel_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(clock_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
+                        LV_EVENT_CLICKED, nullptr);
+    // Шрифт темы (кириллица) локально на панель: дети наследуют его.
+    const lv_font_t* f = UiFontCopy();
+    if (f != nullptr) lv_obj_set_style_text_font(clock_panel_, f, 0);
+
+    clock_lbl_time_ = NewLabel(clock_panel_, "--:--", 0xFFFFFF);
+    lv_obj_align(clock_lbl_time_, LV_ALIGN_TOP_MID, 0, 44);
+    if (const lv_font_t* bf = ClockBigFont()) {
+        lv_obj_set_style_text_font(clock_lbl_time_, bf, 0);
+    }
+
+    clock_lbl_temp_ = NewLabel(clock_panel_, "--°", 0xFFFFFF);
+    lv_obj_align(clock_lbl_temp_, LV_ALIGN_TOP_MID, 0, 116);
+    if (const lv_font_t* mf = ClockMidFont()) {
+        lv_obj_set_style_text_font(clock_lbl_temp_, mf, 0);
+    }
+
+    clock_lbl_desc_ = NewLabel(clock_panel_, "", 0xBFC9D9);
+    lv_obj_align(clock_lbl_desc_, LV_ALIGN_TOP_MID, 0, 158);
+    lv_obj_set_width(clock_lbl_desc_, kW - 24);
+    lv_label_set_long_mode(clock_lbl_desc_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(clock_lbl_desc_, LV_TEXT_ALIGN_CENTER, 0);
+
+    clock_lbl_city_ = NewLabel(clock_panel_, "", 0x8A94A8);
+    lv_obj_align(clock_lbl_city_, LV_ALIGN_TOP_MID, 0, 190);
+    lv_obj_set_width(clock_lbl_city_, kW - 24);
+    lv_label_set_long_mode(clock_lbl_city_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(clock_lbl_city_, LV_TEXT_ALIGN_CENTER, 0);
+
+    UpdateClockOverlay();
+    ESP_LOGI(TAG, "clock overlay built");
+}
+
+void LcdUI::DestroyClockOverlay() {
+    if (clock_panel_ != nullptr) {
+        lv_obj_del(clock_panel_);
+        clock_panel_ = nullptr;
+    }
+    clock_lbl_time_ = nullptr;
+    clock_lbl_temp_ = nullptr;
+    clock_lbl_desc_ = nullptr;
+    clock_lbl_city_ = nullptr;
+}
+
+void LcdUI::SyncClockOverlay() {
+    // Заставка «только часы и погода» показывается, пока экран в «сне»;
+    // пробуждение (касание/голос) снимает оверлей и возвращает обычный экран.
+    if (LcdUiIsSleeping()) {
+        if (clock_panel_ == nullptr) BuildClockOverlay();
+    } else if (clock_panel_ != nullptr) {
+        DestroyClockOverlay();
+    }
+}
+
+void LcdUI::UpdateClockOverlay() {
+    if (clock_panel_ == nullptr) return;
+    time_t now_t = time(nullptr);
+    struct tm lt;
+    localtime_r(&now_t, &lt);
+    if (clock_lbl_time_ != nullptr) {
+        char s[12];
+        strftime(s, sizeof(s), "%H:%M", &lt);
+        lv_label_set_text(clock_lbl_time_, s);
+    }
+    auto w = Weather::GetInstance().Get();
+    if (!w.valid) {
+        if (clock_lbl_temp_ != nullptr) lv_label_set_text(clock_lbl_temp_, "--°");
+        if (clock_lbl_desc_ != nullptr)
+            lv_label_set_text(clock_lbl_desc_, "погода загружается...");
+    } else {
+        char t[16], tmp[24];
+        WeatherTempDeg(t, sizeof(t), w.temp);
+        snprintf(tmp, sizeof(tmp), "%s°", t);
+        if (clock_lbl_temp_ != nullptr) lv_label_set_text(clock_lbl_temp_, tmp);
+        if (clock_lbl_desc_ != nullptr)
+            lv_label_set_text(clock_lbl_desc_, Weather::CodeToRu(w.code));
+    }
+    if (clock_lbl_city_ != nullptr) {
+        std::string city = w.city.empty() ? Weather::GetInstance().GetCity() : w.city;
+        lv_label_set_text(clock_lbl_city_, city.c_str());
+    }
 }
 
 // ---------------- перетаскивание глаз ----------------
@@ -1976,6 +2243,9 @@ void LcdUI::TimerCb(lv_timer_t* t) {
     // Один снимок на весь тик: данные и подпись города всегда из одного города,
     // иначе при смене города карточка и подпись могли разойтись на один тик
     auto w = Weather::GetInstance().Get();
+    if (ui->clock_panel_ != nullptr) {
+        ui->UpdateClockOverlay();
+    }
     if (ui->scene_area_ != nullptr) {
         if (ui->lbl_big_clock_ != nullptr) {
             char s[8];

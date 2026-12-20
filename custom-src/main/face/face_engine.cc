@@ -248,7 +248,14 @@ std::vector<std::string> FaceEngine::GetSceneNames() const {
 }
 
 void FaceEngine::SetIdleCycle(bool on) { idle_cycle_ = on; SaveSettings(); }
-void FaceEngine::SetNightDimming(bool on) { night_dimming_ = on; SaveSettings(); }
+void FaceEngine::SetNightDimming(bool on) {
+    night_dimming_ = on;
+    if (!on && night_on_) {
+        night_on_ = false;
+        LcdUiApplyBacklight();  // вернуть обычную яркость (с учётом сна)
+    }
+    SaveSettings();
+}
 
 void FaceEngine::SetEyeColor(uint8_t r, uint8_t g, uint8_t b, bool auto_color) {
     eye_color_ = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
@@ -439,24 +446,16 @@ void FaceEngine::Tick() {
         next_wander_ms_ = now + 2000UL + (esp_random() % 4000UL);
     }
 
-    // ночной диммер подсветки
+    // ночной диммер подсветки: только отслеживаем переход, саму яркость
+    // применяет LcdUiApplyBacklight (учитывает сон и пользовательскую яркость)
     if (night_dimming_) {
         time_t t = time(nullptr);
         struct tm lt;
         localtime_r(&t, &lt);
         bool night = lt.tm_hour >= 22 || lt.tm_hour < 7;
         if (night != night_on_) {
-            auto backlight = Board::GetInstance().GetBacklight();
-            if (backlight != nullptr) {
-                if (night) {
-                    prev_brightness_ = backlight->brightness();
-                    backlight->SetBrightness(25);
-                    night_on_ = true;
-                } else {
-                    backlight->SetBrightness(prev_brightness_ > 0 ? prev_brightness_ : 100);
-                    night_on_ = false;
-                }
-            }
+            night_on_ = night;
+            LcdUiApplyBacklight();
         }
     }
 

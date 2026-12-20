@@ -21,6 +21,15 @@ std::string LcdUiGetNowPlaying();
 void LcdUiTouchMark();
 bool LcdUiTouchOnUi();
 
+// Сонный режим экрана (реализация в lcd_ui.cc; безопасно из любого таска):
+// таймаут бездействия (NVS «ui»/«sleep», минуты; 0 — выключен) гасит подсветку,
+// касание/голосовое взаимодействие будят. Ночное приглушение учитывается.
+void LcdUiSleepNoteActivity();     // отметить активность (сброс таймера)
+bool LcdUiIsSleeping();            // включена заставка «часы + погода»
+bool LcdUiSleepTouchWake();        // тач: разбудить; true = жест только разбудил (проглотить)
+bool LcdUiTouchWasWake();          // тап был пробуждением (не считать его чатом)
+void LcdUiApplyBacklight();        // применить подсветку по сну/яркости/ночному режиму
+
 // Кандидат в заголовок трека из SetChatMessage (хук в face_engine). Если
 // оверлей «Волны» активен, роль «user», текст вида «Артист - Трек» и он не
 // равен предыдущему — запоминаем: LVGL-таймер поставит заголовок и запросит
@@ -72,6 +81,11 @@ public:
     void SetWeatherOn(bool on);     // карточка погоды на странице глаз
     bool SetPageOn(int idx, bool on);  // false, если просят скрыть единственную видимую
     bool SetSkillOn(int idx, bool on); // перестраивает страницу скиллов
+
+    // Сонный режим: минуты бездействия до экрана-заставки «часы + погода»
+    // (NVS «ui»/«sleep»; 0 — выключено)
+    int GetSleepMinutes();
+    void SetSleepMinutes(int minutes);
 
 private:
     LcdUI() = default;
@@ -126,6 +140,13 @@ private:
     bool page_hidden(int idx) const { return !page_on_[idx]; }
     void RefreshRadioWidgets();
     void RefreshMusicWidgets();
+
+    // сонный режим и заставка «часы + погода» (LVGL-поток)
+    void TickSleep();           // таймер бездействия / пробуждение
+    void SyncClockOverlay();    // заставка видна только во сне
+    void BuildClockOverlay();   // под LVGL-lock
+    void DestroyClockOverlay(); // под LVGL-lock
+    void UpdateClockOverlay();  // время/погода (вызывается из TimerCb)
 
     // меню «Музыка» (lv_layer_top): категории -> жанры/треки -> запуск трека.
     // Данные тянет фон-таск music_menu, LVGL-объекты строит RefreshMusicMenu
@@ -214,12 +235,20 @@ private:
     lv_obj_t* btn_shuf_ = nullptr;
     lv_obj_t* btn_rep_ = nullptr;
 
+    // оверлей «только часы и погода на чёрном фоне» (lv_layer_top)
+    lv_obj_t* clock_panel_ = nullptr;
+    lv_obj_t* clock_lbl_time_ = nullptr;
+    lv_obj_t* clock_lbl_temp_ = nullptr;
+    lv_obj_t* clock_lbl_desc_ = nullptr;
+    lv_obj_t* clock_lbl_city_ = nullptr;
+
     uint8_t bg_preset_ = 0;
     int page_ = 0;
-    // кэш NVS «ui» (wall/wthr/page0..3/skill0..6)
+    // кэш NVS «ui» (wall/wthr/page0..3/skill0..6/sleep)
     bool ui_prefs_loaded_ = false;
     bool wall_on_ = true;
     bool weather_on_ = true;
+    int sleep_min_ = 0;     // таймаут сна в минутах (0 — выключен)
     bool page_on_[4] = {true, true, true, true};
     bool skill_on_[8] = {true, true, true, true, true, true, true, true};
     int16_t drag_last_x_ = -1, drag_last_y_ = -1;

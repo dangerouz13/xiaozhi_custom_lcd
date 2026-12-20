@@ -73,6 +73,7 @@ private:
 // кнопки, ползунки — всё мёртвое). read_cb читает тот же TouchDriver.
 static TouchDriver* s_touch_ptr = nullptr;
 static lv_indev_t* s_touch_indev = nullptr;
+static bool s_touch_swallow = false;  // жест только разбудил экран — не отдаём его UI
 
 static void TouchReadCb(lv_indev_t* /*indev*/, lv_indev_data_t* data) {
     if (s_touch_ptr == nullptr) {
@@ -82,6 +83,13 @@ static void TouchReadCb(lv_indev_t* /*indev*/, lv_indev_data_t* data) {
     bool t;
     uint16_t x, y;
     if (s_touch_ptr->Read(t, x, y) && t) {
+        // Сонный режим: первое касание только будит подсветку; весь жест
+        // (до отпускания) проглатываем, чтобы не нажать кнопку вслепую.
+        if (LcdUiSleepTouchWake()) s_touch_swallow = true;
+        if (s_touch_swallow) {
+            data->state = LV_INDEV_STATE_RELEASED;
+            return;
+        }
         // FT6336 отдаёт сырые координаты — приводим к ориентации экрана,
         // той же трансформацией, что и для «следящих глаз»
         int mx = x, my = y;
@@ -99,6 +107,7 @@ static void TouchReadCb(lv_indev_t* /*indev*/, lv_indev_data_t* data) {
         data->state = LV_INDEV_STATE_PRESSED;
         LcdUiTouchShowMarker(mx, my);
     } else {
+        s_touch_swallow = false;
         data->state = LV_INDEV_STATE_RELEASED;
     }
 }
@@ -154,8 +163,12 @@ private:
 
                 uint32_t press = now - down_start;
 
+                // Касание, которым разбудили погашенный экран, не должно
+                // приводить ни к чату, ни к входу в WiFi-конфиг (long tap).
+                bool was_wake = LcdUiTouchWasWake();
+
                 // long tap
-                if (press > 3000) {
+                if (press > 3000 && !was_wake) {
                     // сначала освобождаем порт 80, иначе конфигурационный AP
                     // не сможет стартовать свой сервер и плата уйдёт в reboot
                     FaceWeb::GetInstance().Stop();
@@ -164,7 +177,7 @@ private:
                     // Если касание попало на элемент экрана (кнопка/ползунок),
                     // LVGL уже отработал клик — штатную реакцию не дублируем.
                     vTaskDelay(pdMS_TO_TICKS(90));
-                    if (LcdUiTouchOnUi()) continue;
+                    if (LcdUiTouchOnUi() || was_wake) continue;
                     // double tap
                     if (now - last_tap < 400) {
                         app.StartListening();
