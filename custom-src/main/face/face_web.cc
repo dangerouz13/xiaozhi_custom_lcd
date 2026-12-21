@@ -11,6 +11,7 @@
 #include "settings.h"
 #include <esp_lvgl_port.h>
 #include "sd_music.h"
+#include "local_music.h"
 #include "weather.h"
 #include <wifi_manager.h>
 #include <board.h>
@@ -234,9 +235,12 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
     <div style="color:var(--mut);font-size:13px;margin-top:4px">PGA и буст применяются сразу (сохраняются в NVS); смена AGC пересоздаёт AFE на лету. Повышайте усиление, пока raw rms не станет около -35…-25 дБ, а clip — 0%.</div>
     <div id="micMsg" style="font-size:13px;color:var(--mut);margin-top:4px"></div>
   </div>
-  <div class="card"><h2>Уровень сигнала</h2>
-    <div id="micMetrics" style="font-size:13px;color:var(--mut)">Метрик пока нет.</div>
-    <div style="color:var(--mut);font-size:13px;margin-top:4px">Обновляется каждые ~2 с, пока идёт запись (сессия/пробуждение). raw — до AFE, afe — после обработки.</div>
+  <div class="card"><h2>Тест микрофона</h2>
+    <div class="row"><button class="go" id="micTestStart">Начать тест</button>
+      <button class="opt" id="micTestStop" style="margin-left:8px">Остановить тест</button>
+      <span id="micTestState" style="font-size:13px;color:var(--mut);margin-left:8px">тест остановлен</span></div>
+    <div id="micMetrics" style="font-size:13px;color:var(--mut);margin-top:4px">Метрик пока нет.</div>
+    <div style="color:var(--mut);font-size:13px;margin-top:4px">Во время теста метрики обновляются каждые ~2 с и дублируются в лог устройства. «Остановить тест» прекращает сбор метрик и вывод в лог. raw — до AFE, afe — после обработки.</div>
   </div>
 </section>
 <section id="t-set">
@@ -358,6 +362,8 @@ document.getElementById('stAdd').onclick=()=>{
      buildRadio();});
 };
 document.querySelectorAll('.tab-btn').forEach(b=>b.onclick=()=>{
+  // Уход с вкладки «Микрофон» останавливает тест — лог не засоряется.
+  if(micTestOn && b.dataset.t!=='mic')micTestSet(false);
   document.querySelectorAll('.tab-btn').forEach(x=>x.classList.remove('on'));b.classList.add('on');
   document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
   document.getElementById('t-'+b.dataset.t).classList.add('on');
@@ -541,12 +547,24 @@ function micShow(c){
 }
 function micMetricsShow(m){
   const e=document.getElementById('micMetrics');
-  if(!m||!m.updated_ms){e.textContent='Метрик пока нет — запустите голосовую сессию или кнопку скилла.';return;}
+  if(!m||!m.updated_ms){e.textContent='Метрик пока нет — нажмите «Начать тест».';return;}
   const vad=(m.vad===1?'речь':(m.vad===0?'тишина':'нет данных'));
   e.textContent='raw: peak '+m.raw_peak_db.toFixed(1)+' дБ, rms '+m.raw_rms_db.toFixed(1)+' дБ, clip '+m.raw_clip_pct.toFixed(2)+'% · '+
     'AFE: peak '+m.afe_peak_db.toFixed(1)+' дБ, rms '+m.afe_rms_db.toFixed(1)+' дБ, clip '+m.afe_clip_pct.toFixed(2)+'% · VAD: '+vad;
 }
-function buildMic(){j('/api/mic').then(c=>{micShow(c);micMetricsShow(c.metrics);});}
+let micTestOn=false;
+function micTestShow(on){
+  micTestOn=!!on;
+  document.getElementById('micTestState').textContent=micTestOn?'тест идёт':'тест остановлен';
+}
+function micTestSet(on){
+  return postJson('/api/mic/test',{enabled:!!on}).then(r=>{
+    if(r&&!r.error){micTestShow(r.test);micMetricsShow(r.metrics);}
+  });
+}
+document.getElementById('micTestStart').onclick=()=>micTestSet(true);
+document.getElementById('micTestStop').onclick=()=>micTestSet(false);
+function buildMic(){j('/api/mic').then(c=>{if(!c||c.error)return;micShow(c);micTestShow(c.test);micMetricsShow(c.metrics);});}
 document.getElementById('micTarget').oninput=()=>{document.getElementById('micTargetv').textContent='-'+document.getElementById('micTarget').value+' дБFS';};
 document.getElementById('micGain').oninput=()=>{document.getElementById('micGainv').textContent=document.getElementById('micGain').value+' дБ';};
 document.getElementById('micAgc').onclick=()=>document.getElementById('micAgc').classList.toggle('on');
@@ -572,7 +590,7 @@ document.getElementById('micReset').onclick=()=>{
 };
 setInterval(()=>{
   const sec=document.getElementById('t-mic');
-  if(!sec||!sec.classList.contains('on'))return;
+  if(!sec||!sec.classList.contains('on')||!micTestOn)return;
   j('/api/mic').then(c=>{if(c&&!c.error)micMetricsShow(c.metrics);});
 },1500);
 load();buildLists();buildRadio();buildScreen();buildMic();
@@ -859,13 +877,15 @@ esp_err_t ApiRadioPlay(httpd_req_t* req) {
     if (!ParseBody(req, buf, sizeof(buf), &root)) return ESP_FAIL;
     const cJSON* idx = cJSON_GetObjectItem(root, "index");
     bool ok = false;
+    if (LocalMusicActive()) LocalMusicStop();
     if (cJSON_IsNumber(idx)) ok = radio().Play((int)idx->valuedouble);
     cJSON_Delete(root);
     return SendJson(req, ok ? JsonOk() : "{\"ok\":false,\"error\":\"не удалось запустить\"}");
 }
 
 esp_err_t ApiRadioStop(httpd_req_t* req) {
-    radio().Stop();
+    if (LocalMusicActive()) LocalMusicStop();
+    else radio().Stop();
     return SendJson(req, JsonOk());
 }
 
@@ -1382,12 +1402,13 @@ std::string MicStatusJson() {
     std::string out(768, '\0');
     int n = snprintf(&out[0], out.size(),
         "{\"ok\":true,\"pga_db\":%d,\"boost_db\":%d,\"agc\":%s,\"agc_mode\":%d,"
-        "\"agc_gain_db\":%d,\"agc_target_dbfs\":%d,"
+        "\"agc_gain_db\":%d,\"agc_target_dbfs\":%d,\"test\":%s,"
         "\"metrics\":{\"raw_peak_db\":%.1f,\"raw_rms_db\":%.1f,\"raw_clip_pct\":%.2f,"
         "\"afe_peak_db\":%.1f,\"afe_rms_db\":%.1f,\"afe_clip_pct\":%.2f,"
         "\"vad\":%d,\"updated_ms\":%u}}",
         c.pga_db, c.boost_db, c.agc ? "true" : "false", c.agc_mode,
         c.agc_gain_db, c.agc_target_dbfs,
+        MicTuning::MetricsEnabled() ? "true" : "false",
         (double)m.raw_peak_db, (double)m.raw_rms_db, (double)m.raw_clip_pct,
         (double)m.afe_peak_db, (double)m.afe_rms_db, (double)m.afe_clip_pct,
         m.vad, (unsigned)m.updated_ms);
@@ -1397,6 +1418,20 @@ std::string MicStatusJson() {
 }
 
 esp_err_t ApiMicGet(httpd_req_t* req) {
+    return SendJson(req, MicStatusJson());
+}
+
+// POST /api/mic/test — старт/остановка теста микрофона (сбор метрик и лог).
+esp_err_t ApiMicTest(httpd_req_t* req) {
+    char buf[128];
+    cJSON* root = nullptr;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("bad json"));
+    }
+    const cJSON* it = cJSON_GetObjectItem(root, "enabled");
+    bool on = cJSON_IsBool(it) ? cJSON_IsTrue(it) : (it && it->valueint != 0);
+    cJSON_Delete(root);
+    MicTuning::SetMetricsEnabled(on);
     return SendJson(req, MicStatusJson());
 }
 
@@ -1507,6 +1542,7 @@ httpd_uri_t gUris[] = {
     {"/api/music/eq", HTTP_POST, ApiMusicEq, nullptr},
     {"/api/mic", HTTP_GET, ApiMicGet, nullptr},
     {"/api/mic", HTTP_POST, ApiMicSet, nullptr},
+    {"/api/mic/test", HTTP_POST, ApiMicTest, nullptr},
     {"/api/tracks", HTTP_GET, ApiTracksStatus, nullptr},
     {"/api/tracks/add", HTTP_POST, ApiTracksAdd, nullptr},
     {"/api/tracks/del", HTTP_POST, ApiTracksDel, nullptr},

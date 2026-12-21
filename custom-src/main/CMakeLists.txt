@@ -54,6 +54,7 @@ set(SOURCES "audio/audio_codec.cc"
              "face/skill_launcher.cc"
              "face/wave_cover.cc"
              "face/music_menu.cc"
+             "face/local_music.cc"
              "main.cc"
             )
 

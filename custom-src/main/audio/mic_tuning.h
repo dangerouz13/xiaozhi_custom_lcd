@@ -56,4 +56,10 @@ void RequestAfeReload();
 void PublishMetrics(const MicMetricsSnapshot& snapshot);
 MicMetricsSnapshot GetMetrics();
 
+// Тест микрофона из веб-интерфейса (вкладка «Микрофон»): пока включён —
+// AfeAudioEngine собирает метрики и пишет их в лог; после остановки теста
+// шум в логе прекращается. По умолчанию выключен.
+void SetMetricsEnabled(bool enabled);
+bool MetricsEnabled();
+
 }  // namespace MicTuning

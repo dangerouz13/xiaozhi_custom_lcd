@@ -2,6 +2,7 @@
 
 #include <esp_log.h>
 
+#include <atomic>
 #include <mutex>
 
 #include "settings.h"
@@ -16,6 +17,7 @@ MicTuningConfig g_cfg;
 std::function<void()> g_afe_reloader;
 bool g_afe_reload_pending = false;
 MicMetricsSnapshot g_metrics;
+std::atomic<bool> g_metrics_enabled{false};
 
 int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
@@ -129,5 +131,18 @@ MicMetricsSnapshot GetMetrics() {
     std::lock_guard<std::mutex> lock(g_mutex);
     return g_metrics;
 }
+
+void SetMetricsEnabled(bool enabled) {
+    bool was = g_metrics_enabled.exchange(enabled);
+    if (was != enabled) {
+        ESP_LOGI(TAG, "mic test %s", enabled ? "started" : "stopped");
+    }
+    if (!enabled && was) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_metrics = MicMetricsSnapshot{};
+    }
+}
+
+bool MetricsEnabled() { return g_metrics_enabled.load(); }
 
 }  // namespace MicTuning

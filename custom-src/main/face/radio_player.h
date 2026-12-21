@@ -7,6 +7,7 @@
 #include <vector>
 #include <mutex>
 #include <atomic>
+#include <cstdint>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -29,6 +30,9 @@ public:
     // oneshot=true — после конца файла останавливается (не переподключается).
     bool PlayUrl(const std::string& url, const std::string& name, bool oneshot);
     bool IsOneshot() const { return oneshot_.load(); }
+    // true один раз, если oneshot-трек (PlayUrl(..., true)) естественно
+    // доиграл до конца потока (не Stop/не замена другим PlayUrl).
+    bool TakeOneshotFinished() { return oneshot_finished_.exchange(false); }
     void Stop();
     bool IsPlaying() const { return playing_.load(); }
     int CurrentIndex() const { return current_index_.load(); }
@@ -42,6 +46,9 @@ private:
 
     static void PlayerEntry(void* arg);
     void PlayerTask();
+    // Запуск задачи плеера (стек в PSRAM, чтобы не зависеть от фрагментации
+    // внутренней RAM). Вызывается под mutex_.
+    bool StartTaskLocked();
     // Просит задачу остановиться и ждёт её завершения (до ~6 с)
     void StopAndWait();
     // Декодированный PCM -> моно -> ресемпл в частоту кодека -> громкость -> кодек.
@@ -64,10 +71,16 @@ private:
     std::atomic<int> current_index_{-1};
     std::atomic<int> volume_{80};
     std::atomic<bool> oneshot_{false};
+    std::atomic<bool> oneshot_finished_{false};
+    std::atomic<uint32_t> play_gen_{0};
     TaskHandle_t task_ = nullptr;
+    std::atomic<bool> task_exited_{true};
+    StackType_t* radio_stack_ = nullptr;  // PSRAM
+    StaticTask_t* radio_tcb_ = nullptr;   // internal
 
     void* resampler_ = nullptr;  // esp_ae_rate_cvt_handle_t
     int resampler_rate_ = 0;
     std::vector<int16_t> mono_buf_;
     std::vector<int16_t> res_buf_;
+    std::vector<int16_t> pcm_buf_;
 };

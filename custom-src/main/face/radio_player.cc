@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstring>
 
+#include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <esp_audio_simple_dec.h>
@@ -33,9 +34,12 @@
 
 namespace {
 
-constexpr int kHttpTimeoutMs = 5000;
+constexpr int kHttpTimeoutMs = 10000;
 constexpr size_t kChunkSize = 4096;        // чтение из HTTP (крупнее — меньше пауз)
-constexpr size_t kInBufLimit = 49152;      // предохранитель входного буфера
+constexpr size_t kInBufLimit = 32768;      // предохранитель входного буфера
+constexpr size_t kPrebufBytes = 16384;     // стартовый запас (~0.5-1 с)
+constexpr size_t kLowMarkBytes = 8192;
+constexpr size_t kDecodeOutInit = 8192;
 constexpr uint32_t kRadioTaskStack = 20480;
 constexpr UBaseType_t kRadioTaskPriority = 2;
 constexpr int kMaxStations = 64;
@@ -153,10 +157,50 @@ bool RadioPlayer::DeleteStation(int index) {
 
 void RadioPlayer::StopAndWait() {
     want_stop_ = true;
-    // чтение из HTTP может блокироваться до таймаута — ждём до ~6 секунд
-    for (int i = 0; i < 120 && playing_.load(); ++i) {
+    // Чтение из HTTP может блокироваться до таймаута (10 с) — ждём, пока
+    // задача реально завершится, иначе нельзя переиспользовать её стек.
+    const bool active = playing_.load() || !task_exited_.load();
+    for (int i = 0; i < 280 && (playing_.load() || !task_exited_.load()); ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+    // Задача могла выставить флаг и ещё не дойти до vTaskDelete.
+    if (active) vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+bool RadioPlayer::StartTaskLocked() {
+    if (!task_exited_.load()) return false;  // прошлый таск ещё не вышел
+    task_exited_.store(false);
+    TaskHandle_t t = nullptr;
+    // Стек плеера — в PSRAM (как у AFE): внутренней RAM на новый таск
+    // (20 КБ подряд) не хватает при активном декодере/обложке.
+    if (radio_stack_ == nullptr) {
+        radio_stack_ = static_cast<StackType_t*>(
+            heap_caps_malloc(kRadioTaskStack * sizeof(StackType_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    }
+    if (radio_stack_ != nullptr) {
+        if (radio_tcb_ == nullptr) {
+            radio_tcb_ = static_cast<StaticTask_t*>(
+                heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
+        }
+        if (radio_tcb_ != nullptr) {
+            t = xTaskCreateStatic(PlayerEntry, "radio", kRadioTaskStack, this,
+                                  kRadioTaskPriority, radio_stack_, radio_tcb_);
+        }
+    }
+    if (t == nullptr) {
+        // Фоллбэк на обычный таск (если PSRAM недоступна).
+        if (xTaskCreate(PlayerEntry, "radio", kRadioTaskStack, this,
+                        kRadioTaskPriority, &t) != pdPASS) {
+            t = nullptr;
+        }
+    }
+    if (t == nullptr) {
+        task_exited_.store(true);
+        return false;
+    }
+    task_ = t;
+    return true;
 }
 
 bool RadioPlayer::Play(int index) {
@@ -178,18 +222,17 @@ bool RadioPlayer::Play(int index) {
         pending_url_.clear();
         pending_name_.clear();
         oneshot_ = false;
+        oneshot_finished_ = false;
+        ++play_gen_;
         pending_index_ = index;
         want_stop_ = false;
         playing_ = true;
         current_index_ = index;
-        TaskHandle_t t = nullptr;
-        if (xTaskCreate(PlayerEntry, "radio", kRadioTaskStack, this,
-                        kRadioTaskPriority, &t) != pdPASS) {
+        if (!StartTaskLocked()) {
             playing_ = false;
             ESP_LOGE(TAG, "Failed to create radio task");
             return false;
         }
-        task_ = t;
     }
     FaceEngine::GetInstance().SetMediaPlaying(true);
     Settings s("radio", true);
@@ -211,14 +254,13 @@ bool RadioPlayer::PlayUrl(const std::string& url, const std::string& name, bool 
         playing_ = true;
         current_index_ = -1;
         oneshot_ = oneshot;
-        TaskHandle_t t = nullptr;
-        if (xTaskCreate(PlayerEntry, "radio", kRadioTaskStack, this,
-                        kRadioTaskPriority, &t) != pdPASS) {
+        oneshot_finished_ = false;
+        ++play_gen_;
+        if (!StartTaskLocked()) {
             playing_ = false;
             ESP_LOGE(TAG, "Failed to create radio task");
             return false;
         }
-        task_ = t;
     }
     FaceEngine::GetInstance().SetMediaPlaying(true);
     ESP_LOGI(TAG, "play url: %s", pending_name_.c_str());
@@ -227,12 +269,15 @@ bool RadioPlayer::PlayUrl(const std::string& url, const std::string& name, bool 
 
 void RadioPlayer::Stop() {
     want_stop_ = true;
+    oneshot_finished_ = false;
+    ++play_gen_;
     FaceEngine::GetInstance().SetMediaPlaying(false);
 }
 
 void RadioPlayer::PlayerEntry(void* arg) {
     auto* self = static_cast<RadioPlayer*>(arg);
     self->PlayerTask();
+    self->task_exited_.store(true);
     vTaskDelete(nullptr);
 }
 
@@ -370,14 +415,14 @@ bool RadioPlayer::EmitPcm(const uint8_t* pcm, int bytes, int channels, int sampl
 
     // громкость (свои «радио»-проценты, штатная громкость кодека не трогается)
     float g = (float)volume_.load() / 100.0f;
-    std::vector<int16_t> out(out_frames);
+    pcm_buf_.resize(out_frames);
     for (int i = 0; i < out_frames; ++i) {
         int v = (int)(out_p[i] * g);
-        out[i] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+        pcm_buf_[i] = (int16_t)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
     }
 
     if (!codec->output_enabled()) codec->EnableOutput(true);
-    codec->OutputData(out);
+    codec->OutputData(pcm_buf_);
     return true;
 }
 
@@ -395,6 +440,7 @@ static void KeepWifiPerf() {
 }
 
 void RadioPlayer::PlayerTask() {
+    const uint32_t my_gen = play_gen_.load();
     Station st;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -420,9 +466,9 @@ void RadioPlayer::PlayerTask() {
     }
 
     std::vector<uint8_t> chunk(kChunkSize);
-    std::vector<uint8_t> out_buf(kChunkSize * 8);
+    std::vector<uint8_t> out_buf(kDecodeOutInit);
     std::vector<uint8_t> in_buf;
-    in_buf.reserve(24576);
+    in_buf.reserve(kPrebufBytes);
 
     while (!want_stop_) {
         in_buf.clear();
@@ -459,7 +505,10 @@ void RadioPlayer::PlayerTask() {
         }
         if (in_buf.empty()) {  // соединение закрылось сразу
             http->Close();
-            if (oneshot_.load()) want_stop_ = true;
+            if (oneshot_.load()) {
+                if (play_gen_.load() == my_gen) oneshot_finished_ = true;
+                want_stop_ = true;
+            }
             if (!want_stop_) vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
@@ -493,10 +542,8 @@ void RadioPlayer::PlayerTask() {
         esp_audio_simple_dec_raw_t raw = {};
         esp_audio_simple_dec_out_t out_frame = {};
 
-        // Префилл: набираем запас данных до старта вывода (~1.5 с), чтобы
-        // сетевые паузы не рвали звук.
-        const size_t kPrebufBytes = 24576;
-        const size_t kLowMarkBytes = 12288;
+        // Префилл: набираем запас данных до старта вывода, чтобы сетевые
+        // паузы не рвали звук.
         while (in_buf.size() < kPrebufBytes && !want_stop_) {
             auto r = http->Read((char*)chunk.data(), chunk.size());
             if (!r || *r <= 0) break;
@@ -518,7 +565,10 @@ void RadioPlayer::PlayerTask() {
                     ESP_LOGW(TAG, "stream ended by peer (oneshot=%d, in_buf=%d)",
                              (int)oneshot_.load(), (int)in_buf.size());
                     // конец потока: для трека (oneshot) — стоп, для радио — переподключение
-                    if (oneshot_.load()) want_stop_ = true;
+                    if (oneshot_.load()) {
+                        if (play_gen_.load() == my_gen) oneshot_finished_ = true;
+                        want_stop_ = true;
+                    }
                     break;
                 }
                 in_buf.insert(in_buf.end(), chunk.begin(), chunk.begin() + n);

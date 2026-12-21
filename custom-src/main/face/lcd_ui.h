@@ -168,6 +168,8 @@ private:
     void BuildWaveOverlay();      // под LVGL-lock
     void DestroyWaveOverlay();    // под LVGL-lock
     void RefreshWave();           // из StateTimerCb: show/hide + заголовок + обложка
+    void ClearWaveCover();        // отвязать/освободить пиксели обложки
+    void UpdateClockTrack();      // обложка/название на заставке сна
 
     lv_obj_t* screen_ = nullptr;
     lv_obj_t* pager_ = nullptr;
@@ -241,6 +243,13 @@ private:
     lv_obj_t* clock_lbl_temp_ = nullptr;
     lv_obj_t* clock_lbl_desc_ = nullptr;
     lv_obj_t* clock_lbl_city_ = nullptr;
+    // В режиме сна при играющей локальной музыке — обложка/трек вместо погоды
+    lv_obj_t* clock_cover_img_ = nullptr;
+    lv_obj_t* clock_lbl_track_ = nullptr;
+    lv_obj_t* clock_lbl_album_ = nullptr;
+    bool clock_track_mode_ = false;
+    bool clock_cover_shown_ = false;
+    bool local_active_prev_ = false;
 
     uint8_t bg_preset_ = 0;
     int page_ = 0;

@@ -9,6 +9,7 @@
 
 #include "radio_player.h"
 #include "sd_music.h"
+#include "local_music.h"
 
 #include <cstdlib>
 #include <string>
@@ -174,6 +175,7 @@ void Register() {
         [](const PropertyList& props) -> ReturnValue {
             int idx = FindStation(props["station"].value<std::string>());
             if (idx < 0) return "Не нашёл станцию. " + StationsList();
+            if (LocalMusicActive()) LocalMusicStop();
             if (!RadioPlayer::GetInstance().Play(idx)) return "Не удалось подключиться к станции";
             return "Играет: " + RadioPlayer::GetInstance().CurrentName();
         });
@@ -181,7 +183,8 @@ void Register() {
     mcp.AddTool(
         "self.radio.stop", "Выключить радио.", PropertyList(),
         [](const PropertyList&) -> ReturnValue {
-            RadioPlayer::GetInstance().Stop();
+            if (LocalMusicActive()) LocalMusicStop();
+            else RadioPlayer::GetInstance().Stop();
             return true;
         });
 
@@ -191,6 +194,7 @@ void Register() {
             auto& rp = RadioPlayer::GetInstance();
             auto st = rp.GetStations();
             if (st.empty()) return "Список радиостанций пуст";
+            if (LocalMusicActive()) LocalMusicStop();
             int n = rp.CurrentIndex() + 1;
             if (n >= (int)st.size() || n < 0) n = 0;
             rp.Play(n);
@@ -203,6 +207,7 @@ void Register() {
             auto& rp = RadioPlayer::GetInstance();
             auto st = rp.GetStations();
             if (st.empty()) return "Список радиостанций пуст";
+            if (LocalMusicActive()) LocalMusicStop();
             int n = rp.CurrentIndex() - 1;
             if (n < 0) n = (int)st.size() - 1;
             rp.Play(n);
@@ -274,6 +279,72 @@ void Register() {
             m.Prev();
             if (!m.IsPlaying()) return "Музыка не играет";
             return "Играет: " + m.CurrentTitle();
+        });
+
+    // Локальное воспроизведение «Волны»/«Музыки» (RadioPlayer) по голосовой
+    // команде с сервера: сервер вызывает эти инструменты, а устройство само
+    // забирает трек через HTTP API /music/* (см. local_music.cc).
+    mcp.AddTool(
+        "self.local_music.wave",
+        "Запустить «Мою волну» в локальном плеере устройства.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            LocalMusicStartWave();
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.play_query",
+        "Включить трек в локальном плеере по поисковому запросу.",
+        PropertyList({Property("query", kPropertyTypeString, std::string(""))}),
+        [](const PropertyList& props) -> ReturnValue {
+            LocalMusicPlayQuery(props["query"].value<std::string>());
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.play_likes",
+        "Включить трек из любимых в локальном плеере.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            LocalMusicPlayLikes();
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.next",
+        "Следующий/пропустить трек в локальном плеере.",
+        PropertyList({Property("reason", kPropertyTypeString, std::string("skip"))}),
+        [](const PropertyList& props) -> ReturnValue {
+            LocalMusicNext(props["reason"].value<std::string>().c_str());
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.like",
+        "Добавить текущий трек в любимые.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            LocalMusicLike();
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.dislike",
+        "Убрать текущий трек из любимых и переключить.",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            LocalMusicDislike();
+            return "ok";
+        });
+
+    mcp.AddTool(
+        "self.local_music.stop",
+        "Остановить локальный плеер (волну/музыку).",
+        PropertyList(),
+        [](const PropertyList&) -> ReturnValue {
+            LocalMusicStop();
+            return "ok";
         });
 }
 

@@ -17,7 +17,7 @@ KEY_LINES = {
     "main/face/face_engine.cc": ["esp_lvgl_port.h", "SetChatMessage", "Включаю", "LcdUiWaveTitleCandidate", "LcdUiApplyBacklight"],
     "main/face/face_data.h": ["kEmotionCount", "kSceneCount"],
     "main/face/lcd_ui.cc": ["BuildSkillPage", "kSkills", "SetWallOn", "SetPageOn", "SetSkillOn", "BuildMusicMenu", "RefreshMusicMenu", "LcdUiPushNowPlaying", "LcdUiGetNowPlaying", "BuildWaveOverlay", "LcdUiWaveTitleCandidate", "WaveCoverTake", "UiHasCyrillic", "g_wave_session", "LcdUiApplyBacklight", "LcdUiSleepTouchWake", "BuildClockOverlay", "TickSleep"],
-    "main/face/wave_cover.cc": ["itunes.apple.com", "jpeg_to_image_fit", "400x400bb", "collectionName"],
+    "main/face/wave_cover.cc": ["/music/cover", "jpeg_to_image_fit", "X-Key", "MALLOC_CAP_SPIRAM"],
     "main/face/wave_cover.h": ["WaveCoverRequest", "WaveCoverTake", "WaveCoverCancel"],
     "main/face/music_menu.cc": ["MusicMenuRequestTracks", "MusicMenuRequestCategories", "MusicMenuTake", "X-Key"],
     "main/face/music_menu.h": ["MusicMenuResult", "MusicMenuRequestTracks", "MusicMenuTake"],

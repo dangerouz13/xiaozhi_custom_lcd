@@ -1,5 +1,6 @@
 #include "afe_audio_engine.h"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -41,6 +42,7 @@ MicWindow g_raw_window;
 MicWindow g_afe_window;
 int g_last_vad_state = -1;
 int64_t g_last_metrics_log_us = 0;
+std::atomic<bool> g_metrics_dirty{false};  // были накоплены окна с прошлого запуска теста
 
 void WindowAdd(MicWindow& w, const int16_t* data, size_t count) {
     if (data == nullptr || count == 0) {
@@ -83,6 +85,16 @@ float WindowClipPct(const MicWindow& w) {
 }
 
 void MaybeLogMicMetrics() {
+    if (!MicTuning::MetricsEnabled()) {
+        if (g_metrics_dirty.exchange(false)) {
+            std::lock_guard<std::mutex> lock(g_metrics_mutex);
+            g_raw_window = MicWindow{};
+            g_afe_window = MicWindow{};
+            g_last_metrics_log_us = 0;
+        }
+        return;
+    }
+    g_metrics_dirty.store(true);
     const int64_t now_us = esp_timer_get_time();
     MicMetricsSnapshot snap;
     {
@@ -273,7 +285,8 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
 
 void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
     // [custom] Метрики сырого PCM до AFE (16 кГц моно после ресемплера).
-    {
+    // Считаем только во время теста микрофона из веба (иначе не тратим CPU).
+    if (MicTuning::MetricsEnabled()) {
         std::lock_guard<std::mutex> lock(g_metrics_mutex);
         WindowAdd(g_raw_window, data.data(), data.size());
     }
@@ -600,7 +613,7 @@ void AfeAudioEngine::ProcessingTask() {
         }
 
         // [custom] Метрики сигнала после AFE (AGC/VAD) + VAD-состояние.
-        {
+        if (MicTuning::MetricsEnabled()) {
             std::lock_guard<std::mutex> lock(g_metrics_mutex);
             if (result->data != nullptr && result->data_size > 0) {
                 WindowAdd(g_afe_window, result->data,

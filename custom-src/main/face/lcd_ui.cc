@@ -13,6 +13,7 @@
 #include "weather.h"
 #include "skill_launcher.h"
 #include "wave_cover.h"
+#include "local_music.h"
 
 #include <wifi_manager.h>
 #include <board.h>
@@ -71,6 +72,7 @@ static std::atomic<uint32_t> g_last_activity_ms{0};
 static std::atomic<uint32_t> g_last_wake_ms{0};
 static std::mutex g_wave_mutex;
 static std::string g_wave_title;        // последний заголовок «Артист - Трек»
+static std::string g_wave_album;        // альбом из ответа локального сервера
 static uint32_t g_wave_title_seq = 0;   // менялся — ставим заголовок и обложку
 
 void LcdUiWaveTitleCandidate(const char* role, const char* content) {
@@ -83,8 +85,25 @@ void LcdUiWaveTitleCandidate(const char* role, const char* content) {
     std::lock_guard<std::mutex> lk(g_wave_mutex);
     if (g_wave_title_seq != 0 && g_wave_title == content) return;  // тот же трек
     g_wave_title = content;
+    g_wave_album.clear();  // альбом подтянет /music/cover (метаданные)
     ++g_wave_title_seq;
     // свёрнутый кнопкой X оверлей показываем заново на новой волне (новом треке)
+    g_wave_wanted.store(true);
+}
+
+// Заголовок локального трека (модуль local_music) в тот же канал, что и
+// серверный SetChatMessage: оверлей обновит заголовок и запросит обложку.
+static void LcdUiLocalTrackTitle(const std::string& title,
+                                 const std::string& album) {
+    if (!g_wave_session.load(std::memory_order_relaxed)) return;
+    if (title.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(g_wave_mutex);
+        if (g_wave_title_seq != 0 && g_wave_title == title) return;
+        g_wave_title = title;
+        g_wave_album = album;
+        ++g_wave_title_seq;
+    }
     g_wave_wanted.store(true);
 }
 
@@ -980,7 +999,11 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
             g_music_menu_wanted.store(false);
             // панель может быть свёрнута (X) и не дойти до сброса в RefreshWave
             WaveCoverCancel();
-            SkillLauncher::StopAll();
+            if (LocalMusicActive()) {
+                LocalMusicStop();
+            } else {
+                SkillLauncher::StopAll();
+            }
             return;
         }
         // «Музыка» — меню на устройстве (категории/треки), без голосовой фразы.
@@ -993,7 +1016,11 @@ void LcdUI::SkillBtnCb(lv_event_t* e) {
             g_music_menu_wanted.store(false);
             g_wave_session.store(true);
             g_wave_wanted.store(true);
+            LocalMusicStartWave();
+            return;
         }
+        // Прочие скиллы (сказки/погода/новости): локальная музыка уступает.
+        if (LocalMusicActive()) LocalMusicStop();
         SkillLauncher::Launch(*def);
     }
 }
@@ -1078,14 +1105,13 @@ void LcdUI::MusicRowBtnCb(lv_event_t* e) {
     } else if (ui.music_view_ == 1) {
         ui.RequestMusicSection("genre:" + item.id, item.title.c_str());
     } else if (ui.music_view_ == 2) {
-        std::string cmd = "__xz_music__:play:" + ui.music_section_ + "|" + item.id;
-        // Закрыть меню и открыть оверлей «Волны»: заголовок/обложка
-        // придут из send_display_message (stt -> SetChatMessage("user")).
+        // Локальное воспроизведение на устройстве (RadioPlayer), как радио.
+        // Меню закрываем, оверлей «Волны» показывает заголовок/обложку.
         g_music_menu_wanted.store(false);
         WaveCoverCancel();  // старый запрос обложки больше не нужен
         g_wave_session.store(true);
         g_wave_wanted.store(true);
-        XiaozhiSendSkillText(cmd.c_str());
+        LocalMusicPlay(ui.music_section_, item.id);
     }
 }
 
@@ -1292,7 +1318,7 @@ void LcdUI::WaveVolUpCb(lv_event_t* e) {
 void LcdUI::WaveStopBtnCb(lv_event_t* e) {
     (void)e;
     LcdUiTouchMark();
-    XiaozhiSendSkillText("стоп волна");
+    LocalMusicStop();
     // Панель закрываем не из её же колбэка, а через флаг (StateTimerCb увидит
     // wanted=false и удалит panel в следующем тике).
     g_wave_session.store(false);
@@ -1309,19 +1335,19 @@ void LcdUI::WaveCloseBtnCb(lv_event_t* e) {
 void LcdUI::WaveLikeBtnCb(lv_event_t* e) {
     (void)e;
     LcdUiTouchMark();
-    XiaozhiSendSkillText("лайк");
+    LocalMusicLike();
 }
 
 void LcdUI::WaveSkipBtnCb(lv_event_t* e) {
     (void)e;
     LcdUiTouchMark();
-    XiaozhiSendSkillText("пропусти");
+    LocalMusicNext("skip");
 }
 
 void LcdUI::WaveDislikeBtnCb(lv_event_t* e) {
     (void)e;
     LcdUiTouchMark();
-    XiaozhiSendSkillText("не нравится");
+    LocalMusicDislike();
 }
 
 void LcdUI::BuildWaveOverlay() {
@@ -1424,61 +1450,72 @@ void LcdUI::DestroyWaveOverlay() {
     wave_close_ = nullptr;
 }
 
+void LcdUI::ClearWaveCover() {
+    if (wave_cover_img_ != nullptr) lv_image_set_src(wave_cover_img_, NULL);
+    if (clock_cover_img_ != nullptr) lv_image_set_src(clock_cover_img_, NULL);
+    clock_cover_shown_ = false;
+    if (wave_pixels_ != nullptr) {
+        heap_caps_free(wave_pixels_);
+        wave_pixels_ = nullptr;
+    }
+    std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+}
+
 // Единственный владелец LVGL-объектов оверлея — StateTimerCb (lock уже взят).
 void LcdUI::RefreshWave() {
-    // На заставке «часы и погода» оверлей «Волны» не перекрывает экран.
-    if (LcdUiIsSleeping()) {
+    const bool sleeping = LcdUiIsSleeping();
+    const bool want = g_wave_wanted.load(std::memory_order_relaxed) && !sleeping;
+    const bool session = g_wave_session.load(std::memory_order_relaxed) ||
+                         LocalMusicActive();
+
+    // Видимость оверлея. На заставке сна оверлей не перекрывает экран, но
+    // состояние трека (заголовок/альбом/обложка) продолжаем вести для часов.
+    if (sleeping) {
         if (wave_panel_ != nullptr) DestroyWaveOverlay();
-        return;
-    }
-    const bool want = g_wave_wanted.load(std::memory_order_relaxed);
-    if (wave_panel_ == nullptr) {
-        if (want) BuildWaveOverlay();
-        return;
-    }
-    if (!want) {
+    } else if (wave_panel_ == nullptr) {
+        if (want) {
+            BuildWaveOverlay();
+        }
+    } else if (!want) {
         DestroyWaveOverlay();
-        if (!g_wave_session.load(std::memory_order_relaxed)) {
-            // «Стоп»: сессия закрыта — забудь трек и обложку до новой «Волны»
+    }
+
+    if (!session) {
+        // Сессия закрыта (стоп/конец очереди/ошибка) — забываем трек и обложку.
+        if (wave_title_seq_ != 0 || !wave_title_text_.empty() ||
+            !wave_album_text_.empty() || wave_pixels_ != nullptr ||
+            wave_cover_req_ms_ != 0) {
             wave_title_seq_ = 0;
             wave_title_text_.clear();
             wave_album_text_.clear();
-            if (wave_pixels_ != nullptr) {
-                heap_caps_free(wave_pixels_);
-                wave_pixels_ = nullptr;
-            }
-            std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
+            ClearWaveCover();
             wave_cover_req_ms_ = 0;
             wave_cover_retries_ = 0;
             WaveCoverCancel();
         }
+        UpdateClockTrack();
         return;
     }
 
-    // заголовок трека из SetChatMessage (таск протокола пишет в g_wave_*)
+    // заголовок трека из SetChatMessage / local_music (g_wave_*)
+    bool title_changed = false;
     std::string title;
+    std::string album_hint;
     uint32_t seq = 0;
     {
         std::lock_guard<std::mutex> lk(g_wave_mutex);
         seq = g_wave_title_seq;
-        if (seq != wave_title_seq_ && !g_wave_title.empty()) title = g_wave_title;
+        if (seq != wave_title_seq_ && !g_wave_title.empty()) {
+            title = g_wave_title;
+            album_hint = g_wave_album;
+        }
     }
     if (!title.empty()) {
+        title_changed = true;
         wave_title_seq_ = seq;
         wave_title_text_ = title;
-        lv_label_set_text(wave_title_, title.c_str());
-        // новый трек — старая обложка/альбом невалидны
-        if (wave_pixels_ != nullptr) {
-            lv_image_set_src(wave_cover_img_, NULL);
-            heap_caps_free(wave_pixels_);
-            wave_pixels_ = nullptr;
-            std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
-        }
-        wave_album_text_.clear();
-        lv_label_set_text(wave_album_, "");
-        lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
-        if (wave_cover_ph_ != nullptr)
-            lv_obj_remove_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+        wave_album_text_ = album_hint;
+        ClearWaveCover();
         wave_cover_req_ms_ = (uint32_t)(esp_timer_get_time() / 1000);
         wave_cover_retries_ = 0;
         WaveCoverRequest(title.c_str());
@@ -1498,9 +1535,9 @@ void LcdUI::RefreshWave() {
     size_t len = 0;
     uint32_t w = 0, h = 0, stride = 0;
     char album[96] = {0};
+    bool got_cover = false;
     if (WaveCoverTake(&px, &len, &w, &h, &stride, album, sizeof(album))) {
-        lv_image_set_src(wave_cover_img_, NULL);   // отвязываем старый дескриптор
-        if (wave_pixels_ != nullptr) heap_caps_free(wave_pixels_);
+        ClearWaveCover();
         wave_pixels_ = px;
         // LVGL 9.5: lv_image_dsc_t != lv_draw_buf_t, поля заполняем напрямую
         std::memset(&wave_dsc_, 0, sizeof(wave_dsc_));
@@ -1510,16 +1547,32 @@ void LcdUI::RefreshWave() {
         wave_dsc_.header.stride = (uint16_t)stride;
         wave_dsc_.data = px;
         wave_dsc_.data_size = (uint32_t)len;
-        lv_image_set_src(wave_cover_img_, &wave_dsc_);
-        lv_image_set_inner_align(wave_cover_img_, LV_IMAGE_ALIGN_STRETCH);
-        lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
-        if (wave_cover_ph_ != nullptr)
-            lv_obj_add_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
-        if (album[0] != '\0' && wave_album_ != nullptr) {
-            wave_album_text_ = album;
-            lv_label_set_text(wave_album_, album);
+        if (album[0] != '\0' && wave_album_text_.empty()) wave_album_text_ = album;
+        got_cover = true;
+    }
+
+    // Обновляем видимые объекты оверлея (если он построен).
+    if (wave_panel_ != nullptr) {
+        if (title_changed) {
+            lv_label_set_text(wave_title_, wave_title_text_.c_str());
+            lv_label_set_text(wave_album_, wave_album_text_.c_str());
+            lv_image_set_src(wave_cover_img_, NULL);
+            lv_obj_add_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+            if (wave_cover_ph_ != nullptr)
+                lv_obj_remove_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (got_cover) {
+            lv_image_set_src(wave_cover_img_, &wave_dsc_);
+            lv_image_set_inner_align(wave_cover_img_, LV_IMAGE_ALIGN_STRETCH);
+            lv_obj_remove_flag(wave_cover_img_, LV_OBJ_FLAG_HIDDEN);
+            if (wave_cover_ph_ != nullptr)
+                lv_obj_add_flag(wave_cover_ph_, LV_OBJ_FLAG_HIDDEN);
+            if (!wave_album_text_.empty())
+                lv_label_set_text(wave_album_, wave_album_text_.c_str());
         }
     }
+    // Заставка сна показывает обложку/трек играющей музыки.
+    UpdateClockTrack();
 }
 
 void LcdUI::BuildMusicPage(lv_obj_t* tile) {
@@ -1620,6 +1673,29 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
     if (changed) {
         lv_label_set_text(ui->lbl_state_, txt);
         lv_obj_set_style_text_color(ui->lbl_state_, Col(col), 0);
+    }
+    // Локальный плеер (волна/музыка, в т.ч. запущенный голосом через MCP):
+    // при старте автоматически открываем плеер с обложкой/кнопками, при
+    // остановке — закрываем. Свёрнутый кнопкой X остаётся свёрнутым до нового
+    // трека (LcdUiLocalTrackTitle снова ставит wanted=true).
+    const bool local_active = LocalMusicActive();
+    const bool local_ended = LocalMusicTakeEnded();
+    if (local_active) {
+        if (!ui->local_active_prev_) {
+            g_wave_session.store(true);
+            g_wave_wanted.store(true);
+            g_music_menu_wanted.store(false);  // плеер поверх меню «Музыка»
+        }
+    } else if (ui->local_active_prev_ || local_ended) {
+        g_wave_session.store(false);
+        g_wave_wanted.store(false);
+    }
+    ui->local_active_prev_ = local_active;
+    std::string local_title;
+    std::string local_album;
+    if (LocalMusicTakeTitle(local_title, local_album)) {
+        LcdUiPushNowPlaying(local_title);
+        LcdUiLocalTrackTitle(local_title, local_album);
     }
     ui->RefreshWave();  // оверлей «Волны» (show/hide, заголовок, обложка)
     ui->RefreshMusicMenu();  // меню «Музыка» (show/hide, приём данных)
@@ -1966,6 +2042,29 @@ void LcdUI::BuildClockOverlay() {
     lv_label_set_long_mode(clock_lbl_city_, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(clock_lbl_city_, LV_TEXT_ALIGN_CENTER, 0);
 
+    // Режим «играет локальная музыка»: обложка + трек + альбом под часами.
+    // Плейсхолдер-текст не показываем: обложка появляется только с реальными
+    // пикселями, а сам режим — только при активном воспроизведении.
+    clock_cover_img_ = lv_image_create(clock_panel_);
+    lv_obj_set_size(clock_cover_img_, 96, 96);
+    lv_obj_align(clock_cover_img_, LV_ALIGN_TOP_MID, 0, 66);
+    lv_obj_add_flag(clock_cover_img_, LV_OBJ_FLAG_HIDDEN);
+
+    clock_lbl_track_ = NewLabel(clock_panel_, "", 0xDCE6F5);
+    lv_obj_set_width(clock_lbl_track_, kW - 16);
+    lv_obj_align(clock_lbl_track_, LV_ALIGN_TOP_MID, 0, 164);
+    lv_label_set_long_mode(clock_lbl_track_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(clock_lbl_track_, LV_TEXT_ALIGN_CENTER, 0);
+
+    clock_lbl_album_ = NewLabel(clock_panel_, "", 0x8A94A8);
+    lv_obj_set_width(clock_lbl_album_, kW - 16);
+    lv_obj_align(clock_lbl_album_, LV_ALIGN_TOP_MID, 0, 190);
+    lv_label_set_long_mode(clock_lbl_album_, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(clock_lbl_album_, LV_TEXT_ALIGN_CENTER, 0);
+
+    clock_track_mode_ = false;
+    clock_cover_shown_ = false;
+    UpdateClockTrack();
     UpdateClockOverlay();
     ESP_LOGI(TAG, "clock overlay built");
 }
@@ -1979,6 +2078,77 @@ void LcdUI::DestroyClockOverlay() {
     clock_lbl_temp_ = nullptr;
     clock_lbl_desc_ = nullptr;
     clock_lbl_city_ = nullptr;
+    clock_cover_img_ = nullptr;
+    clock_lbl_track_ = nullptr;
+    clock_lbl_album_ = nullptr;
+    clock_track_mode_ = false;
+    clock_cover_shown_ = false;
+}
+
+void LcdUI::UpdateClockTrack() {
+    if (clock_panel_ == nullptr) return;
+    // Заставка сна показывает трек/обложку только при реально играющей
+    // локальной музыке (не при ожидании ответа сервера и не после стопа).
+    const bool track_mode =
+        LocalMusicActive() && RadioPlayer::GetInstance().IsPlaying();
+    if (track_mode != clock_track_mode_) {
+        clock_track_mode_ = track_mode;
+        if (track_mode) {
+            if (clock_lbl_time_ != nullptr)
+                lv_obj_align(clock_lbl_time_, LV_ALIGN_TOP_MID, 0, 4);
+            if (clock_lbl_temp_ != nullptr)
+                lv_obj_add_flag(clock_lbl_temp_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_desc_ != nullptr)
+                lv_obj_add_flag(clock_lbl_desc_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_city_ != nullptr)
+                lv_obj_add_flag(clock_lbl_city_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_track_ != nullptr)
+                lv_obj_remove_flag(clock_lbl_track_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_album_ != nullptr)
+                lv_obj_remove_flag(clock_lbl_album_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            if (clock_lbl_time_ != nullptr)
+                lv_obj_align(clock_lbl_time_, LV_ALIGN_TOP_MID, 0, 44);
+            if (clock_lbl_temp_ != nullptr)
+                lv_obj_remove_flag(clock_lbl_temp_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_desc_ != nullptr)
+                lv_obj_remove_flag(clock_lbl_desc_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_city_ != nullptr)
+                lv_obj_remove_flag(clock_lbl_city_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_track_ != nullptr)
+                lv_obj_add_flag(clock_lbl_track_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_lbl_album_ != nullptr)
+                lv_obj_add_flag(clock_lbl_album_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_cover_img_ != nullptr)
+                lv_obj_add_flag(clock_cover_img_, LV_OBJ_FLAG_HIDDEN);
+            if (clock_cover_shown_ && clock_cover_img_ != nullptr) {
+                lv_image_set_src(clock_cover_img_, NULL);
+                clock_cover_shown_ = false;
+            }
+        }
+    }
+    if (!track_mode) return;
+    if (clock_lbl_track_ != nullptr) {
+        lv_label_set_text(clock_lbl_track_, wave_title_text_.c_str());
+    }
+    if (clock_lbl_album_ != nullptr) {
+        lv_label_set_text(clock_lbl_album_, wave_album_text_.c_str());
+    }
+    if (clock_cover_img_ == nullptr) return;
+    if (wave_pixels_ != nullptr) {
+        if (!clock_cover_shown_) {
+            lv_image_set_src(clock_cover_img_, &wave_dsc_);
+            lv_image_set_inner_align(clock_cover_img_, LV_IMAGE_ALIGN_STRETCH);
+            clock_cover_shown_ = true;
+        }
+        lv_obj_remove_flag(clock_cover_img_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (clock_cover_shown_) {
+            lv_image_set_src(clock_cover_img_, NULL);
+            clock_cover_shown_ = false;
+        }
+        lv_obj_add_flag(clock_cover_img_, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void LcdUI::SyncClockOverlay() {
@@ -2076,8 +2246,11 @@ void LcdUI::DotCb(lv_event_t* e) {
 
 void LcdUI::RadioPlayCb(lv_event_t* e) {
     auto& r = RadioPlayer::GetInstance();
-    if (r.IsPlaying()) r.Stop();
-    else {
+    if (r.IsPlaying()) {
+        if (LocalMusicActive()) LocalMusicStop();
+        else r.Stop();
+    } else {
+        if (LocalMusicActive()) LocalMusicStop();
         int idx = r.CurrentIndex();
         if (idx < 0) idx = 0;
         r.Play(idx);
@@ -2090,6 +2263,7 @@ void LcdUI::RadioPrevCb(lv_event_t* e) {
     if (n <= 0) return;
     int idx = r.CurrentIndex() - 1;
     if (idx < 0) idx = n - 1;
+    if (LocalMusicActive()) LocalMusicStop();
     r.Play(idx);
 }
 
@@ -2097,6 +2271,7 @@ void LcdUI::RadioNextCb(lv_event_t* e) {
     auto& r = RadioPlayer::GetInstance();
     int n = (int)r.GetStations().size();
     if (n <= 0) return;
+    if (LocalMusicActive()) LocalMusicStop();
     r.Play((r.CurrentIndex() + 1) % n);
 }
 
