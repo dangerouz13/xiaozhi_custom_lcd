@@ -469,6 +469,10 @@ void RadioPlayer::PlayerTask() {
     std::vector<uint8_t> out_buf(kDecodeOutInit);
     std::vector<uint8_t> in_buf;
     in_buf.reserve(kPrebufBytes);
+    // oneshot-трек (локальная «Волна/Музыка» через прокси сервера) умеет
+    // докачиваться после обрыва сети через Range с места, докуда дочитали.
+    const bool resumable = oneshot_.load();
+    size_t stream_offset = 0;  // байт потока уже передано декодеру
 
     while (!want_stop_) {
         in_buf.clear();
@@ -482,6 +486,10 @@ void RadioPlayer::PlayerTask() {
         http->SetHeader("Accept", "audio/mpeg, audio/aac, audio/*");
         http->SetHeader("Accept-Encoding", "identity");
         http->SetHeader("Icy-MetaData", "0");
+        if (resumable && stream_offset > 0) {
+            std::string range = "bytes=" + std::to_string(stream_offset) + "-";
+            http->SetHeader("Range", range);
+        }
         auto opened = http->Open("GET", st.url);
         if (!opened) {
             ESP_LOGW(TAG, "open failed: %s", opened.error().ToString().c_str());
@@ -490,6 +498,15 @@ void RadioPlayer::PlayerTask() {
             continue;
         }
         auto status = http->GetStatusCode();
+        if (resumable && stream_offset > 0 && status && *status == 416) {
+            // Запрошенный Range за пределами файла: трек уже дочитан.
+            ESP_LOGW(TAG, "range not satisfiable (offset=%u) — end of track",
+                     (unsigned)stream_offset);
+            http->Close();
+            if (play_gen_.load() == my_gen) oneshot_finished_ = true;
+            want_stop_ = true;
+            break;
+        }
         if (!status || *status < 200 || *status >= 300) {
             ESP_LOGW(TAG, "HTTP status %d", status ? *status : -1);
             http->Close();
@@ -498,14 +515,21 @@ void RadioPlayer::PlayerTask() {
         }
 
         // первый кусок — на сниффинг формата
+        bool sniff_failed = false;
         while (in_buf.empty() && !want_stop_) {
             auto r = http->Read((char*)chunk.data(), chunk.size());
-            if (!r) break;
-            if (*r > 0) in_buf.insert(in_buf.end(), chunk.begin(), chunk.begin() + *r);
+            if (!r) {
+                sniff_failed = true;
+                break;
+            }
+            if (*r <= 0) break;  // EOF
+            in_buf.insert(in_buf.end(), chunk.begin(), chunk.begin() + *r);
         }
-        if (in_buf.empty()) {  // соединение закрылось сразу
+        if (in_buf.empty()) {  // соединение закрылось или ошибка чтения
             http->Close();
-            if (oneshot_.load()) {
+            // Ошибка сети (не EOF) для oneshot — не конец трека: переподключимся
+            // (с Range, если уже что-то проиграли).
+            if (!sniff_failed && oneshot_.load()) {
                 if (play_gen_.load() == my_gen) oneshot_finished_ = true;
                 want_stop_ = true;
             }
@@ -591,11 +615,13 @@ void RadioPlayer::PlayerTask() {
                 if (dr != ESP_AUDIO_ERR_OK) {
                     // сбойный фрагмент: отступаем понемногу, чтобы не зациклиться
                     if (++err_streak > 16) {
+                        if (resumable) stream_offset += in_buf.size();
                         in_buf.clear();
                         err_streak = 0;
                     } else {
                         size_t step = std::min<size_t>(in_buf.size(), 64);
                         in_buf.erase(in_buf.begin(), in_buf.begin() + step);
+                        if (resumable) stream_offset += step;
                     }
                     break;
                 }
@@ -605,6 +631,7 @@ void RadioPlayer::PlayerTask() {
                 if (consumed > 0) {
                     size_t c = std::min((size_t)consumed, in_buf.size());
                     in_buf.erase(in_buf.begin(), in_buf.begin() + c);
+                    if (resumable) stream_offset += c;
                 }
                 if (out_frame.decoded_size > 0) {
                     if (!info_ok) {
@@ -625,6 +652,7 @@ void RadioPlayer::PlayerTask() {
 
             if (in_buf.size() > kInBufLimit) {
                 in_buf.erase(in_buf.begin(), in_buf.begin() + 16384);
+                if (resumable) stream_offset += 16384;
             }
         }
 

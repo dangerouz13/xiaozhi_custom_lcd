@@ -1652,6 +1652,14 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
     ui->TickSleep();
     ui->SyncClockOverlay();
     DeviceState st = Application::GetInstance().GetDeviceState();
+    // Пробуждение/диалог поверх локальной музыки: останавливаем сессию
+    // «Волна/Музыка» (стоп плеера + /music/stop). Иначе поток остаётся
+    // открытым, а после прощания/диалога трек продолжает играть.
+    if (st != kDeviceStateIdle && ui->last_dev_state_ == kDeviceStateIdle &&
+        LocalMusicActive()) {
+        LocalMusicStop();
+    }
+    ui->last_dev_state_ = (int)st;
     const char* txt = "";
     uint32_t col = 0x2BE864;
     switch (st) {

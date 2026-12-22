@@ -250,6 +250,7 @@ private:
     bool clock_track_mode_ = false;
     bool clock_cover_shown_ = false;
     bool local_active_prev_ = false;
+    int last_dev_state_ = -1;   // для детекта выхода из Idle (стоп локальной музыки)
 
     uint8_t bg_preset_ = 0;
     int page_ = 0;
