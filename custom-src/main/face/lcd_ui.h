@@ -21,6 +21,29 @@ std::string LcdUiGetNowPlaying();
 void LcdUiTouchMark();
 bool LcdUiTouchOnUi();
 
+// Иконка будильника в таскбаре рядом с часами (активные напоминания).
+// Безопасно из любого таска: только атомарный флаг, LVGL-объект
+// переключается в TimerCb под LVGL-lock.
+void LcdUiSetAlarmActive(bool active);
+
+// Список активных задач для экранного листа «Напоминания» (кнопка-будильник
+// открывает его по тапу). Данные заполняет фоновый опрос задач в face_web;
+// LVGL-объекты строит StateTimerCb под LVGL-lock. Потокобезопасно.
+struct LcdTaskItem {
+    std::string id;
+    std::string title;
+    long long when;      // remind_at или due (epoch sec), 0 — нет времени
+    bool has_when;
+    bool announced;      // одноразовое уже прозвучало
+    std::string repeat;  // daily/weekdays/weekly/monthly или ""
+};
+void LcdUiSetTasks(const std::vector<LcdTaskItem>& tasks);
+// Запросить внеочередной опрос сервера (например, после локального add/done).
+void LcdUiRequestTasksRefresh();
+bool LcdUiTakeTasksRefresh();
+// Забрать отложенное действие из экранного листа: action = "done"/"delete".
+bool LcdUiTakeTaskAction(std::string& action, std::string& id);
+
 // Сонный режим экрана (реализация в lcd_ui.cc; безопасно из любого таска):
 // таймаут бездействия (NVS «ui»/«sleep», минуты; 0 — выключен) гасит подсветку,
 // касание/голосовое взаимодействие будят. Ночное приглушение учитывается.
@@ -161,6 +184,16 @@ private:
     static void MusicBackBtnCb(lv_event_t* e);
     static void MusicRowBtnCb(lv_event_t* e);
 
+    // лист «Напоминания» (lv_layer_top): открывается кнопкой-будильником
+    void BuildTasksPanel();     // под LVGL-lock
+    void DestroyTasksPanel();   // под LVGL-lock
+    void RefreshTasks();        // из StateTimerCb: show/hide + приём списка
+    void RenderTasksRows();     // перерисовать строки tasks_list_
+    static void TasksCloseBtnCb(lv_event_t* e);
+    static void TasksDoneBtnCb(lv_event_t* e);
+    static void TasksDeleteBtnCb(lv_event_t* e);
+    static void AlarmIconBtnCb(lv_event_t* e);
+
     // оверлей «Волны» (lv_layer_top, поверх всего): обложка + заголовок +
     // альбом + Лайк/Диз/Дальше/Стоп + X. Строится/снимается из StateTimerCb по
     // флагу g_wave_wanted. X только сворачивает (g_wave_session остаётся),
@@ -180,6 +213,7 @@ private:
     // таскбар
     lv_obj_t* lbl_time_ = nullptr;
     lv_obj_t* lbl_state_ = nullptr;  // индикатор состояния ассистента («Слушаю»/«Говорю»)
+    lv_obj_t* alarm_icon_ = nullptr; // будильник: есть активные напоминания
     lv_obj_t* wifi_bars_[4] = {nullptr, nullptr, nullptr, nullptr};
     lv_obj_t* lbl_batt_ = nullptr;
     lv_obj_t* bar_batt_ = nullptr;
@@ -200,6 +234,14 @@ private:
     std::string music_section_;        // текущий раздел треков (для команды)
     int music_view_ = 0;               // 0=категории, 1=жанры, 2=треки
     std::vector<MusicMenuEntry> music_items_;
+
+    // лист «Напоминания» на lv_layer_top()
+    lv_obj_t* tasks_panel_ = nullptr;
+    lv_obj_t* tasks_title_ = nullptr;
+    lv_obj_t* tasks_list_ = nullptr;
+    std::vector<LcdTaskItem> tasks_items_;
+    uint32_t tasks_seen_version_ = 0;
+    bool tasks_rebuild_ = false;
 
     // оверлей «Волны»: обложка/заголовок/кнопки на lv_layer_top()
     lv_obj_t* wave_panel_ = nullptr;

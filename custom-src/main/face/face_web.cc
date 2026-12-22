@@ -6,9 +6,12 @@
 #include "ip_camera.h"
 #include "radio_player.h"
 #include "lcd_ui.h"
+#include "skill_launcher.h"
+#include <application.h>
 #include <esp_wifi.h>
 #include <esp_event.h>
 #include "settings.h"
+#include "system_info.h"
 #include <esp_lvgl_port.h>
 #include "sd_music.h"
 #include "local_music.h"
@@ -24,6 +27,9 @@
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <time.h>
+#include <vector>
+#include <utility>
 
 #define TAG "FaceWeb"
 
@@ -74,6 +80,7 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
 <button class="tab-btn" data-t="touch">Touch</button>
 <button class="tab-btn" data-t="eq">Эквалайзер</button>
 <button class="tab-btn" data-t="mic">Микрофон</button>
+<button class="tab-btn" data-t="tasks">Задачи</button>
 <button class="tab-btn" data-t="set">Настройки</button>
 </nav></header>
 <main>
@@ -243,6 +250,29 @@ label.swl{display:flex;align-items:center;gap:8px;color:var(--mut);cursor:pointe
     <div style="color:var(--mut);font-size:13px;margin-top:4px">Во время теста метрики обновляются каждые ~2 с и дублируются в лог устройства. «Остановить тест» прекращает сбор метрик и вывод в лог. raw — до AFE, afe — после обработки.</div>
   </div>
 </section>
+<section id="t-tasks">
+  <div class="card"><h2>Задачи и напоминания</h2>
+    <div class="row"><input type="text" id="tkTitle" placeholder="Купить хлеб">
+      <input type="datetime-local" id="tkRemind" style="background:#0f1524;border:1px solid var(--line);color:var(--txt);padding:8px 10px;border-radius:9px">
+      <select id="tkRepeat" style="background:#0f1524;border:1px solid var(--line);color:var(--txt);padding:8px 10px;border-radius:9px">
+        <option value="">без повтора</option>
+        <option value="daily">каждый день</option>
+        <option value="weekdays">по будням</option>
+        <option value="weekly">каждую неделю</option>
+        <option value="monthly">каждый месяц</option>
+      </select>
+      <button class="go" id="tkAdd">Добавить</button></div>
+    <div style="color:var(--mut);font-size:13px;margin:2px 0 6px">Время — для напоминания (необязательно). Голосом: «напомни завтра в 18:00 позвонить маме», «напоминай каждый день в 8:30 принять таблетку».</div>
+    <div id="tkList"></div>
+    <div id="tkMsg" style="font-size:13px;color:var(--mut);margin-top:4px"></div>
+  </div>
+  <div class="card"><h2>Подключение к серверу</h2>
+    <div style="color:var(--mut);font-size:13px;margin-bottom:4px">Устройство, настроенное на сервере, работает без токена. Токен нужен только для посторонних клиентов (берётся в /admin → «Задачи»). URL можно оставить пустым — берётся адрес сервера из настроек сети (порт 8003).</div>
+    <div class="row"><input type="text" id="tkUrl" placeholder="http://192.168.1.10:8003 (пусто — авто)">
+    <input type="text" id="tkToken" placeholder="токен (необязательно)"></div>
+    <div class="row"><button class="go" id="tkSave">Сохранить</button></div>
+  </div>
+</section>
 <section id="t-set">
   <div class="card"><h2>Режимы</h2>
     <label class="swl"><div class="sw on" id="swEnabled"></div>Движок глаз включён</label>
@@ -361,13 +391,72 @@ document.getElementById('stAdd').onclick=()=>{
      if(!r.error){document.getElementById('stName').value='';document.getElementById('stUrl').value='';}
      buildRadio();});
 };
+function tkFmt(ts){
+  if(!ts) return '';
+  const d=new Date(ts*1000);
+  return d.toLocaleDateString('ru-RU',{day:'numeric',month:'short'})+' '+
+    d.toLocaleTimeString('ru-RU',{hour:'2-digit',minute:'2-digit'});
+}
+function tkMsg(t){const el=document.getElementById('tkMsg');if(el)el.textContent=t||'';}
+async function buildTasks(){
+  const c=await j('/api/tasks/config');
+  if(!c.error){
+    document.getElementById('tkUrl').value=c.url||'';
+    document.getElementById('tkToken').value=c.token||'';
+  }
+  const r=await j('/api/tasks');
+  const box=document.getElementById('tkList'); box.innerHTML='';
+  if(r.error){tkMsg('Ошибка: '+r.error);return;}
+  tkMsg('');
+  const tasks=(r.tasks||[]).filter(t=>!t.done);
+  if(!tasks.length){
+    box.innerHTML='<div style="color:var(--mut);font-size:13px">Активных задач нет.</div>';
+    return;
+  }
+  const repLabels={daily:'каждый день',weekdays:'по будням',weekly:'каждую неделю',monthly:'каждый месяц'};
+  tasks.forEach(t=>{
+    const row=document.createElement('div');
+    row.style.cssText='display:flex;gap:8px;align-items:center;padding:8px 0;border-top:1px solid var(--line)';
+    const ck=document.createElement('button'); ck.className='opt'; ck.textContent='\u2713'; ck.title='Выполнено';
+    ck.onclick=()=>postJson('/api/tasks',{action:'done',id:t.id,done:true}).then(()=>buildTasks());
+    const txt=document.createElement('div'); txt.style.cssText='flex:1';
+    const when=tkFmt(t.remind_at||t.due);
+    const rep=repLabels[t.repeat]?(' · '+repLabels[t.repeat]):'';
+    txt.textContent=t.title+(when?(' — '+when):'')+rep;
+    const del=document.createElement('button'); del.className='opt'; del.textContent='\u2715';
+    del.onclick=()=>{if(confirm('Удалить задачу?'))postJson('/api/tasks',{action:'delete',id:t.id}).then(()=>buildTasks());};
+    row.appendChild(ck); row.appendChild(txt); row.appendChild(del); box.appendChild(row);
+  });
+}
+document.getElementById('tkAdd').onclick=()=>{
+  const title=document.getElementById('tkTitle').value.trim();
+  if(!title){tkMsg('Введите название задачи');return;}
+  const rv=document.getElementById('tkRemind').value;
+  const ts=rv?Math.floor(new Date(rv).getTime()/1000):null;
+  const repEl=document.getElementById('tkRepeat');
+  const rep=repEl?repEl.value:'';
+  const body={action:'add',title};
+  if(rep)body.repeat=rep;
+  if(ts&&!isNaN(ts)){body.remind_at=ts;body.due=ts;}
+  postJson('/api/tasks',body).then(r=>{
+    if(r&&r.error){tkMsg('Ошибка: '+r.error);return;}
+    document.getElementById('tkTitle').value='';document.getElementById('tkRemind').value='';
+    if(repEl)repEl.value='';
+    buildTasks();
+  });
+};
+document.getElementById('tkSave').onclick=()=>{
+  postJson('/api/tasks/config',{url:document.getElementById('tkUrl').value.trim(),token:document.getElementById('tkToken').value.trim()})
+    .then(r=>{tkMsg(r&&r.error?('Ошибка: '+r.error):'Сохранено');buildTasks();});
+};
 document.querySelectorAll('.tab-btn').forEach(b=>b.onclick=()=>{
   // Уход с вкладки «Микрофон» останавливает тест — лог не засоряется.
   if(micTestOn && b.dataset.t!=='mic')micTestSet(false);
   document.querySelectorAll('.tab-btn').forEach(x=>x.classList.remove('on'));b.classList.add('on');
   document.querySelectorAll('section').forEach(s=>s.classList.remove('on'));
   document.getElementById('t-'+b.dataset.t).classList.add('on');
-  if(b.dataset.t==='mic')buildMic();});
+  if(b.dataset.t==='mic')buildMic();
+  if(b.dataset.t==='tasks')buildTasks();});
 document.getElementById('hexGo').onclick=()=>{
   const hex=document.getElementById('hexIn').value.trim();
   j('/api/eyes/color',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({hex})}).then(load)};
@@ -1473,6 +1562,219 @@ esp_err_t ApiMicSet(httpd_req_t* req) {
     return SendJson(req, MicStatusJson());
 }
 
+// ---------------- задачи: прокси на сервер (/device/tasks) ----------------
+// Вкладка «Задачи» локальной страницы проксирует запросы на сервер :8003 с
+// токеном из NVS («tasks»/«token»). URL сервера — NVS «tasks»/«url»; если
+// пусто, хост берётся из websocket.url (порт :8003, как у локальной музыки).
+
+std::string TasksBaseUrl() {
+    std::string url;
+    {
+        Settings s("tasks", false);
+        url = s.GetString("url", "");
+    }
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    if (!url.empty()) return url;
+    {
+        Settings s("websocket", false);
+        url = s.GetString("url", "");
+    }
+    auto scheme = url.find("://");
+    if (scheme != std::string::npos) url = url.substr(scheme + 3);
+    auto slash = url.find('/');
+    if (slash != std::string::npos) url = url.substr(0, slash);
+    auto colon = url.rfind(':');
+    if (colon != std::string::npos) url = url.substr(0, colon);
+    if (url.empty()) return "http://ttgg.mooo.com:8003";
+    return "http://" + url + ":8003";
+}
+
+std::string TasksToken() {
+    Settings s("tasks", false);
+    return s.GetString("token", "");
+}
+
+bool TasksHttp(const char* method, const std::string& path, const std::string& req_body,
+               std::string& resp_body, int& status_code) {
+    status_code = 0;
+    resp_body.clear();
+    if (!WifiManager::GetInstance().IsConnected()) return false;
+    auto network = Board::GetInstance().GetNetwork();
+    if (network == nullptr) return false;
+    auto http = network->CreateHttp(0);
+    if (!http) return false;
+    const std::string url = TasksBaseUrl() + path;
+    http->SetTimeout(12000);
+    http->SetHeader("Accept", "application/json");
+    http->SetHeader("Accept-Encoding", "identity");
+    const std::string token = TasksToken();
+    if (!token.empty()) http->SetHeader("X-Tasks-Token", token);
+    std::string mac = SystemInfo::GetMacAddress();
+    if (!mac.empty()) http->SetHeader("X-Device-Mac", mac);
+    if (method[0] == 'P') {
+        http->SetHeader("Content-Type", "application/json");
+        http->SetContent(std::string(req_body));
+    }
+    auto opened = http->Open(method, url);
+    if (!opened) {
+        ESP_LOGW(TAG, "tasks http open failed: %s", url.c_str());
+        http->Close();
+        return false;
+    }
+    auto status = http->GetStatusCode();
+    status_code = status ? *status : 0;
+    char buf[512];
+    while (true) {
+        auto n = http->Read(buf, sizeof(buf));
+        if (!n || *n <= 0) break;
+        resp_body.append(buf, (size_t)*n);
+        if (resp_body.size() > 64 * 1024) break;
+    }
+    http->Close();
+    return true;
+}
+
+esp_err_t ApiTasksConfigGet(httpd_req_t* req) {
+    cJSON* root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "url", TasksBaseUrl().c_str());
+    cJSON_AddStringToObject(root, "token", TasksToken().c_str());
+    char* s = cJSON_PrintUnformatted(root);
+    std::string body = s ? s : "{}";
+    if (s) free(s);
+    cJSON_Delete(root);
+    return SendJson(req, body);
+}
+
+esp_err_t ApiTasksConfigPost(httpd_req_t* req) {
+    char buf[512];
+    cJSON* root;
+    if (!ParseBody(req, buf, sizeof(buf), &root)) {
+        return SendJson(req, JsonErr("bad json"));
+    }
+    Settings s("tasks", true);
+    const cJSON* u = cJSON_GetObjectItem(root, "url");
+    if (cJSON_IsString(u)) s.SetString("url", u->valuestring ? u->valuestring : "");
+    const cJSON* t = cJSON_GetObjectItem(root, "token");
+    if (cJSON_IsString(t)) s.SetString("token", t->valuestring ? t->valuestring : "");
+    cJSON_Delete(root);
+    return SendJson(req, JsonOk());
+}
+
+esp_err_t ApiTasksGet(httpd_req_t* req) {
+    std::string body;
+    int status = 0;
+    if (!TasksHttp("GET", "/device/tasks?include_done=1", "", body, status)) {
+        return SendJson(req, JsonErr("нет связи с сервером"));
+    }
+    if (status == 401) return SendJson(req, JsonErr("сервер не авторизовал устройство"));
+    if (body.empty()) return SendJson(req, JsonErr("пустой ответ сервера"));
+    return SendJson(req, body);
+}
+
+esp_err_t ApiTasksPost(httpd_req_t* req) {
+    int len = req->content_len;
+    if (len <= 0 || len > 8192) return SendJson(req, JsonErr("bad body"));
+    std::string in((size_t)len, '\0');
+    int got = 0;
+    while (got < len) {
+        int n = httpd_req_recv(req, &in[0] + got, (size_t)(len - got));
+        if (n <= 0) return SendJson(req, JsonErr("bad body"));
+        got += n;
+    }
+    std::string body;
+    int status = 0;
+    if (!TasksHttp("POST", "/device/tasks", in, body, status)) {
+        return SendJson(req, JsonErr("нет связи с сервером"));
+    }
+    if (status == 401) return SendJson(req, JsonErr("сервер не авторизовал устройство"));
+    if (body.empty()) return SendJson(req, JsonErr("пустой ответ сервера"));
+    if (status == 200) LcdUiRequestTasksRefresh();
+    return SendJson(req, body);
+}
+
+// Фоновый опрос задач: раз в ~15 с (из цикла FaceWeb::StartTask).
+// 1) иконка будильника в таскбаре, если есть активные напоминания;
+// 2) если напоминание наступило, а WS-коннект закрыт (устройство в Idle
+//    отключается — планировщик сервера доставить не может), открываем
+//    свежую сессию фразой «наступившие напоминания»: серверный скилл
+//    «Задачи» отдаст текст напоминания в TTS.
+void TasksPollOnce() {
+    if (!WifiManager::GetInstance().IsConnected()) return;
+    std::string body;
+    int status = 0;
+    if (!TasksHttp("GET", "/device/tasks", "", body, status) ||
+        status != 200 || body.empty()) {
+        static uint32_t s_last_err_log_ms = 0;
+        uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (s_last_err_log_ms == 0 || (now_ms - s_last_err_log_ms) >= 300000) {
+            s_last_err_log_ms = now_ms;
+            ESP_LOGW(TAG, "tasks poll failed: status=%d", status);
+        }
+        return;
+    }
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (root == nullptr) return;
+    const cJSON* okj = cJSON_GetObjectItem(root, "ok");
+    if (!cJSON_IsTrue(okj)) {
+        cJSON_Delete(root);
+        return;
+    }
+    const cJSON* nowj = cJSON_GetObjectItem(root, "now");
+    const double now = cJSON_IsNumber(nowj) ? nowj->valuedouble
+                                              : (double)time(nullptr);
+    bool due_now = false;
+    std::vector<LcdTaskItem> items;
+    const cJSON* tasks = cJSON_GetObjectItem(root, "tasks");
+    if (cJSON_IsArray(tasks)) {
+        const cJSON* it = nullptr;
+        cJSON_ArrayForEach(it, tasks) {
+            const cJSON* done = cJSON_GetObjectItem(it, "done");
+            if (cJSON_IsTrue(done)) continue;
+            const cJSON* idj = cJSON_GetObjectItem(it, "id");
+            const cJSON* titlej = cJSON_GetObjectItem(it, "title");
+            const cJSON* rem = cJSON_GetObjectItem(it, "remind_at");
+            const cJSON* due = cJSON_GetObjectItem(it, "due");
+            const cJSON* ann = cJSON_GetObjectItem(it, "announced_at");
+            const cJSON* rep = cJSON_GetObjectItem(it, "repeat");
+            if (items.size() < 50) {
+                LcdTaskItem item;
+                item.id = (cJSON_IsString(idj) && idj->valuestring) ? idj->valuestring : "";
+                item.title = (cJSON_IsString(titlej) && titlej->valuestring)
+                                 ? titlej->valuestring
+                                 : "";
+                long long when = 0;
+                if (cJSON_IsNumber(rem) && rem->valuedouble > 0) {
+                    when = (long long)rem->valuedouble;
+                } else if (cJSON_IsNumber(due) && due->valuedouble > 0) {
+                    when = (long long)due->valuedouble;
+                }
+                item.when = when;
+                item.has_when = when > 0;
+                item.announced = cJSON_IsNumber(ann);
+                item.repeat = (cJSON_IsString(rep) && rep->valuestring) ? rep->valuestring : "";
+                if (!item.id.empty()) items.push_back(std::move(item));
+            }
+            if (!cJSON_IsNumber(rem) || rem->valuedouble <= 0) continue;
+            if (!cJSON_IsNumber(ann) && rem->valuedouble <= now + 1.0) {
+                due_now = true;
+            }
+        }
+    }
+    cJSON_Delete(root);
+    LcdUiSetTasks(items);
+    LcdUiSetAlarmActive(!items.empty());
+    if (!due_now) return;
+    static uint32_t s_last_trigger_ms = 0;
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    if (s_last_trigger_ms != 0 && (now_ms - s_last_trigger_ms) < 3000) return;
+    if (LocalMusicActive()) return;
+    if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
+    if (Application::GetInstance().IsAudioChannelOpen()) return;
+    s_last_trigger_ms = now_ms;
+    ESP_LOGI(TAG, "due task reminder -> playback session");
+    XiaozhiSendSkillText("наступившие напоминания");
+}
+
 // ---------------- «сейчас играет» для серверных навыков ----------------
 // Навык (music/wave/story) шлёт точное название проигрываемого трека:
 //   POST /api/nowplaying  {"text":"Название исполнителя"}
@@ -1562,6 +1864,10 @@ httpd_uri_t gUris[] = {
     {"/api/ui/skill", HTTP_POST, ApiUiSkill, nullptr},
     {"/api/nowplaying", HTTP_POST, ApiNowPlayingPost, nullptr},
     {"/api/nowplaying", HTTP_GET, ApiNowPlayingGet, nullptr},
+    {"/api/tasks/config", HTTP_GET, ApiTasksConfigGet, nullptr},
+    {"/api/tasks/config", HTTP_POST, ApiTasksConfigPost, nullptr},
+    {"/api/tasks", HTTP_GET, ApiTasksGet, nullptr},
+    {"/api/tasks", HTTP_POST, ApiTasksPost, nullptr},
 };
 
 } // namespace
@@ -1624,11 +1930,18 @@ void FaceWeb::StartTask(void* /*arg*/) {
     // освобождают порт мгновенно (у esp-wifi-connect свой event loop,
     // событие может не дойти — поэтому страховка обязательна).
     WifiDisconnectedRegister();
+    uint32_t last_poll_ms = 0;
+    bool polled_once = false;
+    bool prev_idle = false;
     while (true) {
         bool connected = WifiManager::GetInstance().IsConnected();
         if (connected && !self.running_) {
             httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
             cfg.max_uri_handlers = (int)(sizeof(gUris) / sizeof(gUris[0])) + 10;
+            // Не даём входящим соединениям браузера занять все сокеты ESP32:
+            // при 4 открытых + WS клиент задач падал с ENFILE (native=23).
+            cfg.max_open_sockets = 4;
+            cfg.lru_purge_enable = true;
             httpd_handle_t server = nullptr;
             if (httpd_start(&server, &cfg) == ESP_OK) {
                 for (auto& uri : gUris) httpd_register_uri_handler(server, &uri);
@@ -1639,10 +1952,48 @@ void FaceWeb::StartTask(void* /*arg*/) {
         } else if (!connected && self.running_) {
             self.Stop();  // страховка, если событие не сработало
         }
-        vTaskDelay(pdMS_TO_TICKS(connected ? 5000 : 200));
+        if (connected) {
+            uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
+            bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+            // Опрашивать HTTP можно только когда WS-канал реально закрыт.
+            // Idle с открытым WS (например, после skill-сессии, пока сервер
+            // не закрыл коннект) — не повод открывать второй сокет: сервер
+            // сам доставит напоминание по WS, а HTTP падал с ENFILE.
+            bool can_poll = idle && !Application::GetInstance().IsAudioChannelOpen();
+            if (can_poll && !prev_idle) polled_once = false;
+            prev_idle = can_poll;
+            if (can_poll) {
+                std::string act, id;
+                if (LcdUiTakeTaskAction(act, id)) {
+                    std::string req = "{\"action\":\"" + act + "\",\"id\":\"" + id + "\"";
+                    if (act == "done") req += ",\"done\":true";
+                    req += "}";
+                    std::string rbody;
+                    int rstatus = 0;
+                    if (!TasksHttp("POST", "/device/tasks", req, rbody, rstatus) ||
+                        rstatus != 200) {
+                        ESP_LOGW(TAG, "tasks action failed: %s status=%d",
+                                 act.c_str(), rstatus);
+                    }
+                    polled_once = false;
+                    last_poll_ms = now_ms;
+                }
+                bool refresh = LcdUiTakeTasksRefresh();
+                if (!polled_once || refresh || (now_ms - last_poll_ms) >= 15000) {
+                    polled_once = true;
+                    last_poll_ms = now_ms;
+                    TasksPollOnce();
+                }
+            }
+        } else {
+            polled_once = false;
+            prev_idle = false;
+            LcdUiSetAlarmActive(false);
+        }
+        vTaskDelay(pdMS_TO_TICKS(connected ? 1000 : 200));
     }
 }
 
 void FaceWeb::Start() {
-    xTaskCreatePinnedToCore(StartTask, "faceweb", 6144, this, 4, nullptr, 0);
+    xTaskCreatePinnedToCore(StartTask, "faceweb", 8192, this, 4, nullptr, 0);
 }

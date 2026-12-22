@@ -233,6 +233,64 @@ int ClampI(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 }  // namespace
 
+// Активные напоминания (флаг из фонового опроса задач в face_web).
+static std::atomic<bool> g_alarm_active{false};
+
+void LcdUiSetAlarmActive(bool active) {
+    g_alarm_active.store(active, std::memory_order_relaxed);
+}
+
+// Экранный лист «Напоминания»: потокобезопасный снимок задач + очередь действий.
+static std::mutex g_tasks_mu;
+static std::vector<LcdTaskItem> g_tasks_items;
+static uint32_t g_tasks_version = 0;
+static std::atomic<bool> g_tasks_panel_wanted{false};
+static std::atomic<bool> g_tasks_refresh_wanted{false};
+static std::mutex g_task_action_mu;
+static std::string g_task_action_name;
+static std::string g_task_action_id;
+
+void LcdUiSetTasks(const std::vector<LcdTaskItem>& tasks) {
+    std::lock_guard<std::mutex> lk(g_tasks_mu);
+    g_tasks_items = tasks;
+    g_tasks_version++;
+}
+
+void LcdUiRequestTasksRefresh() {
+    g_tasks_refresh_wanted.store(true, std::memory_order_relaxed);
+}
+
+bool LcdUiTakeTasksRefresh() {
+    return g_tasks_refresh_wanted.exchange(false, std::memory_order_relaxed);
+}
+
+bool LcdUiTakeTaskAction(std::string& action, std::string& id) {
+    std::lock_guard<std::mutex> lk(g_task_action_mu);
+    if (g_task_action_name.empty()) return false;
+    action = g_task_action_name;
+    id = g_task_action_id;
+    g_task_action_name.clear();
+    g_task_action_id.clear();
+    return true;
+}
+
+static void TasksPushAction(const char* action, const std::string& id) {
+    std::lock_guard<std::mutex> lk(g_task_action_mu);
+    g_task_action_name = action ? action : "";
+    g_task_action_id = id;
+    g_tasks_refresh_wanted.store(true, std::memory_order_relaxed);
+}
+
+static uint32_t TasksSnapshotVersion() {
+    std::lock_guard<std::mutex> lk(g_tasks_mu);
+    return g_tasks_version;
+}
+
+static std::vector<LcdTaskItem> TasksSnapshotItems() {
+    std::lock_guard<std::mutex> lk(g_tasks_mu);
+    return g_tasks_items;
+}
+
 // ---------------- маркер «тач попал на наш UI» ----------------
 
 static inline uint32_t UiNowMs() { return (uint32_t)(esp_timer_get_time() / 1000); }
@@ -510,6 +568,59 @@ void LcdUI::BuildTaskbar(lv_obj_t* parent) {
 
     lbl_time_ = NewLabel(tb, "--:--", 0xFFFFFF);
     lv_obj_align(lbl_time_, LV_ALIGN_CENTER, 0, 0);
+
+    // Кнопка-будильник справа от часов: круглый циферблат с ушками и
+    // стрелками (вектор из LVGL-объектов, без шрифтовых символов). Тап
+    // открывает лист «Напоминания» (см. RefreshTasks).
+    alarm_icon_ = lv_obj_create(tb);
+    lv_obj_remove_style_all(alarm_icon_);
+    lv_obj_set_size(alarm_icon_, 20, 20);
+    lv_obj_align(alarm_icon_, LV_ALIGN_CENTER, 36, 0);
+    lv_obj_set_style_bg_color(alarm_icon_, Col(0x1B2433), 0);
+    lv_obj_set_style_bg_opa(alarm_icon_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(alarm_icon_, 6, 0);
+    lv_obj_add_flag(alarm_icon_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(alarm_icon_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(alarm_icon_, AlarmIconBtnCb, LV_EVENT_CLICKED, nullptr);
+    {
+        const uint32_t c = 0xFFD23F;
+        auto* body = lv_obj_create(alarm_icon_);
+        lv_obj_remove_style_all(body);
+        lv_obj_set_size(body, 12, 11);
+        lv_obj_set_pos(body, 4, 6);
+        lv_obj_set_style_radius(body, 6, 0);
+        lv_obj_set_style_border_width(body, 2, 0);
+        lv_obj_set_style_border_color(body, Col(c), 0);
+        lv_obj_set_style_border_opa(body, LV_OPA_COVER, 0);
+        lv_obj_set_style_bg_opa(body, LV_OPA_TRANSP, 0);
+        auto* ear_l = lv_obj_create(alarm_icon_);
+        lv_obj_remove_style_all(ear_l);
+        lv_obj_set_size(ear_l, 5, 3);
+        lv_obj_set_pos(ear_l, 2, 4);
+        lv_obj_set_style_radius(ear_l, 2, 0);
+        lv_obj_set_style_bg_color(ear_l, Col(c), 0);
+        lv_obj_set_style_bg_opa(ear_l, LV_OPA_COVER, 0);
+        auto* ear_r = lv_obj_create(alarm_icon_);
+        lv_obj_remove_style_all(ear_r);
+        lv_obj_set_size(ear_r, 5, 3);
+        lv_obj_set_pos(ear_r, 13, 4);
+        lv_obj_set_style_radius(ear_r, 2, 0);
+        lv_obj_set_style_bg_color(ear_r, Col(c), 0);
+        lv_obj_set_style_bg_opa(ear_r, LV_OPA_COVER, 0);
+        auto* hand_v = lv_obj_create(alarm_icon_);
+        lv_obj_remove_style_all(hand_v);
+        lv_obj_set_size(hand_v, 2, 4);
+        lv_obj_set_pos(hand_v, 9, 8);
+        lv_obj_set_style_bg_color(hand_v, Col(c), 0);
+        lv_obj_set_style_bg_opa(hand_v, LV_OPA_COVER, 0);
+        auto* hand_h = lv_obj_create(alarm_icon_);
+        lv_obj_remove_style_all(hand_h);
+        lv_obj_set_size(hand_h, 3, 2);
+        lv_obj_set_pos(hand_h, 10, 11);
+        lv_obj_set_style_bg_color(hand_h, Col(c), 0);
+        lv_obj_set_style_bg_opa(hand_h, LV_OPA_COVER, 0);
+    }
+    lv_obj_add_flag(alarm_icon_, LV_OBJ_FLAG_HIDDEN);
 
     // индикатор состояния ассистента: «Слушаю»/«Говорю» слева от часов
     lbl_state_ = NewLabel(tb, "", 0x2BE864);
@@ -1287,6 +1398,205 @@ void LcdUI::RefreshMusicMenu() {
     RenderMusicRows();
 }
 
+// ---------------- лист «Напоминания» (lv_layer_top) ----------------
+// Открывается тапом по кнопке-будильнику в таскбаре. Список активных задач:
+// «OK» отмечает выполненной, «X» удаляет. Сетевые действия ставит в очередь
+// для фонового таска face_web (LcdUiTakeTaskAction), он же обновляет список
+// через LcdUiSetTasks. LVGL-объекты трогает только StateTimerCb.
+static std::string TaskWhenText(long long ts) {
+    if (ts <= 0) return "";
+    time_t tt = (time_t)ts;
+    struct tm lt;
+    localtime_r(&tt, &lt);
+    char b[32];
+    strftime(b, sizeof(b), "%d.%m %H:%M", &lt);
+    return std::string(b);
+}
+
+static const char* TaskRepeatLabel(const std::string& r) {
+    if (r == "daily") return "каждый день";
+    if (r == "weekdays") return "по будням";
+    if (r == "weekly") return "каждую неделю";
+    if (r == "monthly") return "каждый месяц";
+    return "";
+}
+
+void LcdUI::AlarmIconBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    g_tasks_panel_wanted.store(true, std::memory_order_relaxed);
+    LcdUiRequestTasksRefresh();
+}
+
+void LcdUI::TasksCloseBtnCb(lv_event_t* e) {
+    (void)e;
+    LcdUiTouchMark();
+    g_tasks_panel_wanted.store(false, std::memory_order_relaxed);
+}
+
+void LcdUI::TasksDoneBtnCb(lv_event_t* e) {
+    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    if (!btn) return;
+    LcdUiTouchMark();
+    auto& ui = LcdUI::GetInstance();
+    uintptr_t v = (uintptr_t)lv_obj_get_user_data(btn);
+    if (v == 0 || v > ui.tasks_items_.size()) return;
+    TasksPushAction("done", ui.tasks_items_[v - 1].id);
+}
+
+void LcdUI::TasksDeleteBtnCb(lv_event_t* e) {
+    lv_obj_t* btn = static_cast<lv_obj_t*>(lv_event_get_target(e));
+    if (!btn) return;
+    LcdUiTouchMark();
+    auto& ui = LcdUI::GetInstance();
+    uintptr_t v = (uintptr_t)lv_obj_get_user_data(btn);
+    if (v == 0 || v > ui.tasks_items_.size()) return;
+    TasksPushAction("delete", ui.tasks_items_[v - 1].id);
+}
+
+void LcdUI::RenderTasksRows() {
+    if (tasks_list_ == nullptr) return;
+    while (lv_obj_get_child_cnt(tasks_list_) > 0) {
+        lv_obj_del(lv_obj_get_child(tasks_list_, 0));
+    }
+    tasks_items_ = TasksSnapshotItems();
+    const lv_font_t* f = UiFontCopy();
+    if (tasks_items_.empty()) {
+        lv_obj_t* l = NewLabel(tasks_list_, "Нет активных напоминаний", 0x8A94A8);
+        lv_obj_set_width(l, kW - 32);
+        if (f != nullptr) lv_obj_set_style_text_font(l, f, 0);
+        lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+        return;
+    }
+    int line_h = (f != nullptr && f->line_height > 0) ? (int)f->line_height : 24;
+    int row_h = line_h * 2 + 14;
+    if (row_h < 46) row_h = 46;
+    if (row_h > 76) row_h = 76;
+    const int row_w = kW - 16;
+    const int btn_w = 34;
+    const int btn_h = 26;
+    const int text_w = row_w - 12 - btn_w * 2 - 8;
+    if (text_w < 60) return;
+    for (size_t i = 0; i < tasks_items_.size(); ++i) {
+        const LcdTaskItem& it = tasks_items_[i];
+        lv_obj_t* row = lv_obj_create(tasks_list_);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_size(row, row_w, row_h);
+        lv_obj_set_style_bg_color(row, Col(0x1B2433), 0);
+        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(row, 8, 0);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+
+        lv_obj_t* t = NewLabel(row, it.title.c_str(), 0xDCE6F5);
+        if (f != nullptr) lv_obj_set_style_text_font(t, f, 0);
+        lv_obj_set_pos(t, 8, 4);
+        lv_obj_set_size(t, text_w, line_h);
+        lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
+
+        std::string sub = TaskWhenText(it.when);
+        const char* rep = TaskRepeatLabel(it.repeat);
+        if (rep != nullptr && rep[0] != '\0') {
+            if (!sub.empty()) sub += " · ";
+            sub += rep;
+        } else if (it.announced) {
+            if (!sub.empty()) sub += " · ";
+            sub += "прозвучало";
+        }
+        if (!sub.empty()) {
+            lv_obj_t* s = NewLabel(row, sub.c_str(), 0x8A94A8);
+            if (f != nullptr) lv_obj_set_style_text_font(s, f, 0);
+            lv_obj_set_pos(s, 8, 4 + line_h);
+            lv_obj_set_size(s, text_w, line_h);
+            lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
+        }
+
+        lv_obj_t* ok = NewBtn(row, "OK", btn_w, btn_h, TasksDoneBtnCb);
+        lv_obj_set_pos(ok, row_w - 8 - btn_w * 2 - 4, (row_h - btn_h) / 2);
+        lv_obj_set_style_bg_color(ok, Col(0x2E7D32), 0);
+        lv_obj_set_user_data(ok, (void*)(uintptr_t)(i + 1));
+        lv_obj_t* del = NewBtn(row, "X", btn_w, btn_h, TasksDeleteBtnCb);
+        lv_obj_set_pos(del, row_w - 8 - btn_w, (row_h - btn_h) / 2);
+        lv_obj_set_style_bg_color(del, Col(0x8A2A2A), 0);
+        lv_obj_set_user_data(del, (void*)(uintptr_t)(i + 1));
+    }
+}
+
+void LcdUI::BuildTasksPanel() {
+    tasks_panel_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(tasks_panel_);
+    lv_obj_set_size(tasks_panel_, kW, kH);
+    lv_obj_set_pos(tasks_panel_, 0, 0);
+    lv_obj_set_style_bg_color(tasks_panel_, Col(0x070A10), 0);
+    lv_obj_set_style_bg_opa(tasks_panel_, LV_OPA_COVER, 0);
+    lv_obj_add_flag(tasks_panel_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(tasks_panel_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(tasks_panel_, [](lv_event_t*) { LcdUiTouchMark(); },
+                        LV_EVENT_CLICKED, nullptr);
+    const lv_font_t* f = UiFontCopy();
+    if (f != nullptr) lv_obj_set_style_text_font(tasks_panel_, f, 0);
+
+    tasks_title_ = NewLabel(tasks_panel_, "Напоминания", 0xFFD23F);
+    lv_obj_set_pos(tasks_title_, 8, 6);
+    lv_obj_set_width(tasks_title_, kW - 52);
+    if (f != nullptr && f->line_height > 0)
+        lv_obj_set_height(tasks_title_, (int)f->line_height);
+    lv_label_set_long_mode(tasks_title_, LV_LABEL_LONG_DOT);
+
+    lv_obj_t* close = NewBtn(tasks_panel_, "X", 28, 24, TasksCloseBtnCb);
+    lv_obj_set_pos(close, kW - 34, 2);
+
+    tasks_list_ = lv_obj_create(tasks_panel_);
+    lv_obj_remove_style_all(tasks_list_);
+    lv_obj_set_pos(tasks_list_, 6, 34);
+    lv_obj_set_size(tasks_list_, kW - 12, kH - 40);
+    lv_obj_set_style_bg_opa(tasks_list_, LV_OPA_TRANSP, 0);
+    lv_obj_set_flex_flow(tasks_list_, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(tasks_list_, 4, 0);
+    lv_obj_set_style_pad_all(tasks_list_, 2, 0);
+    lv_obj_add_flag(tasks_list_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(tasks_list_, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(tasks_list_, LV_SCROLLBAR_MODE_AUTO);
+
+    tasks_seen_version_ = TasksSnapshotVersion();
+    tasks_rebuild_ = false;
+    RenderTasksRows();
+}
+
+void LcdUI::DestroyTasksPanel() {
+    if (tasks_panel_ != nullptr) {
+        lv_obj_del(tasks_panel_);
+        tasks_panel_ = nullptr;
+    }
+    tasks_title_ = nullptr;
+    tasks_list_ = nullptr;
+    tasks_items_.clear();
+    tasks_rebuild_ = false;
+}
+
+void LcdUI::RefreshTasks() {
+    const bool sleeping = LcdUiIsSleeping();
+    const bool idle = Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+    const bool want = g_tasks_panel_wanted.load(std::memory_order_relaxed) &&
+                      !sleeping && idle;
+    if (tasks_panel_ == nullptr) {
+        if (want) BuildTasksPanel();
+        return;
+    }
+    if (!want) {
+        if (sleeping || !idle)
+            g_tasks_panel_wanted.store(false, std::memory_order_relaxed);
+        DestroyTasksPanel();
+        return;
+    }
+    const uint32_t ver = TasksSnapshotVersion();
+    if (tasks_rebuild_ || ver != tasks_seen_version_) {
+        tasks_rebuild_ = false;
+        tasks_seen_version_ = ver;
+        RenderTasksRows();
+    }
+}
+
 // ---------------- оверлей «Волны» ----------------
 // Полноэкранная модалка на lv_layer_top(): обложка, заголовок трека, две
 // кнопки громкости (±10% локально, codec out) и красная «СТОП». ВАЖНО: СТОП
@@ -1644,6 +1954,10 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
             const lv_font_t* copy = UiFontCopy();
             if (copy != nullptr) lv_obj_set_style_text_font(ui->music_panel_, copy, 0);
         }
+        if (ui->tasks_panel_ != nullptr) {
+            const lv_font_t* copy = UiFontCopy();
+            if (copy != nullptr) lv_obj_set_style_text_font(ui->tasks_panel_, copy, 0);
+        }
         if (ui->clock_panel_ != nullptr) {
             const lv_font_t* copy = UiFontCopy();
             if (copy != nullptr) lv_obj_set_style_text_font(ui->clock_panel_, copy, 0);
@@ -1658,6 +1972,13 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
     if (st != kDeviceStateIdle && ui->last_dev_state_ == kDeviceStateIdle &&
         LocalMusicActive()) {
         LocalMusicStop();
+    }
+    // Skill-сессия (manual stop) завершилась: TTS stop перевёл в Idle, но WS
+    // оставался открытым. Закрываем канал, чтобы устройство вернулось в
+    // настоящий Idle: сервер снимет коннект, а опрос задач снова сможет
+    // открыть HTTP-сокет и доставить следующее напоминание без тапа по экрану.
+    if (st == kDeviceStateIdle && ui->last_dev_state_ != kDeviceStateIdle) {
+        Application::GetInstance().CloseAudioChannelIfOpen();
     }
     ui->last_dev_state_ = (int)st;
     const char* txt = "";
@@ -1707,6 +2028,7 @@ void LcdUI::StateTimerCb(lv_timer_t* t) {
     }
     ui->RefreshWave();  // оверлей «Волны» (show/hide, заголовок, обложка)
     ui->RefreshMusicMenu();  // меню «Музыка» (show/hide, приём данных)
+    ui->RefreshTasks();  // лист «Напоминания» (show/hide, список задач)
 }
 
 // ---------------- фон и страницы ----------------
@@ -2422,6 +2744,13 @@ void LcdUI::TimerCb(lv_timer_t* t) {
         char s[8];
         strftime(s, sizeof(s), "%H:%M", &lt);
         lv_label_set_text(ui->lbl_time_, s);
+    }
+    if (ui->alarm_icon_) {
+        if (g_alarm_active.load(std::memory_order_relaxed)) {
+            lv_obj_remove_flag(ui->alarm_icon_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(ui->alarm_icon_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     // Один снимок на весь тик: данные и подпись города всегда из одного города,
     // иначе при смене города карточка и подпись могли разойтись на один тик

@@ -35,7 +35,9 @@ APP_H_DECL = """
      * WITHOUT changing device state or aborting current playback. Falls back
      * to the regular wake-word flow when no audio channel is open.
      */
-    void SendSkillText(const std::string& text);""".encode("utf-8")
+    void SendSkillText(const std::string& text);
+    bool IsAudioChannelOpen() const;
+    void CloseAudioChannelIfOpen();""".encode("utf-8")
 APP_CC_ANCHOR = b"void Application::WakeWordInvoke(const std::string& wake_word) {"
 APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
     // SendSkillText: playback session v3 (reuse open channel, no mic)
@@ -99,58 +101,90 @@ APP_CC_IMPL = """void Application::SendSkillText(const std::string& text) {
     });
 }
 
+bool Application::IsAudioChannelOpen() const {
+    return protocol_ != nullptr && protocol_->IsAudioChannelOpened();
+}
+
+void Application::CloseAudioChannelIfOpen() {
+    Schedule([this]() {
+        if (protocol_ != nullptr) {
+            bool was_open = protocol_->IsAudioChannelOpened();
+            // Закрываем и «пассивно оборванный» канал: иначе EspTcp держит fd
+            // до следующего OpenAudioChannel и сокеты на устройстве кончаются.
+            protocol_->CloseAudioChannel(false);
+            if (was_open) {
+                ESP_LOGI(TAG, "audio channel closed after playback session");
+            }
+        }
+    });
+}
+
 """.encode("utf-8")
 
 def patch_application(root, make_backup):
-    """Вставляет SendSkillText в апстрим main/application.h/.cc. Идемпотентно."""
-    targets = [
-        (os.path.join(root, "main", "application.h"), APP_H_ANCHOR, APP_H_DECL, True,
-         b"void SendSkillText(const std::string& text);"),
-        (os.path.join(root, "main", "application.cc"), APP_CC_ANCHOR, APP_CC_IMPL, False,
-         b"SendSkillText: playback session v3 (reuse open channel, no mic)"),
-    ]
-    for path, anchor, block, after, v2_marker in targets:
+    """Вставляет SendSkillText и хелперы WS-канала в upstream application.h/.cc."""
+    h_path = os.path.join(root, "main", "application.h")
+    cc_path = os.path.join(root, "main", "application.cc")
+    for path in (h_path, cc_path):
         if not os.path.isfile(path):
             print(f"Не найден {path} — это точно корень xiaozhi-esp32?")
             return False
-        with open(path, "rb") as fh:
-            data = fh.read()
-        if v2_marker in data:
-            print(f"Уже пропатчен: {os.path.basename(path)} (v2)")
-            continue
-        if b"SendSkillText" in data:
-            # Старый патч (v1/6517132): вырезаем устаревший блок и ставим v2.
-            if not after:
-                start = data.find(b"void Application::SendSkillText")
-                end = data.find(anchor, start)
-                if start >= 0 and end > start:
-                    eol = b"\r\n" if b"\r\n" in data else b"\n"
-                    data = data[:start] + block.replace(b"\n", eol) + data[end:]
-                    with open(path, "wb") as fh:
-                        fh.write(data)
-                    print(f"Обновлён устаревший патч: {os.path.basename(path)} (v2)")
-                    continue
-                print(f"Устаревший SendSkillText не удалось вырезать из {path} — откатите main/application.cc из .orig или git checkout")
-                return False
-            print(f"Уже пропатчен: {os.path.basename(path)}")
-            continue
-        if anchor not in data:
-            print(f"Якорь не найден в {path} — версия прошивки не v2.6.0?")
+
+    # --- application.h ---
+    with open(h_path, "rb") as fh:
+        data = fh.read()
+    if b"CloseAudioChannelIfOpen" in data:
+        print("Уже пропатчен: application.h (v4)")
+    else:
+        if APP_H_ANCHOR not in data:
+            print(f"Якорь не найден в {h_path} — версия прошивки не v2.6.0?")
             return False
         eol = b"\r\n" if b"\r\n" in data else b"\n"
-        block = block.replace(b"\n", eol)
-        if after:
-            ins = data.index(anchor) + len(anchor)
-            new = data[:ins] + eol + block + data[ins:]
+        old_decl = b"void SendSkillText(const std::string& text);"
+        if old_decl in data:
+            # Миграция v2/v3: дописываем только новые объявления.
+            extra = b"\n    bool IsAudioChannelOpen() const;\n    void CloseAudioChannelIfOpen();"
+            ins = data.index(old_decl) + len(old_decl)
+            data = data[:ins] + extra.replace(b"\n", eol) + data[ins:]
         else:
-            new = data.replace(anchor, block + anchor)
+            block = APP_H_DECL.replace(b"\n", eol)
+            ins = data.index(APP_H_ANCHOR) + len(APP_H_ANCHOR)
+            data = data[:ins] + eol + block + data[ins:]
         if make_backup:
-            bak = path + ".orig"
+            bak = h_path + ".orig"
             if not os.path.isfile(bak):
-                shutil.copy2(path, bak)
-        with open(path, "wb") as fh:
-            fh.write(new)
-        print(f"Запатчен: {os.path.basename(path)} (добавлен SendSkillText)")
+                shutil.copy2(h_path, bak)
+        with open(h_path, "wb") as fh:
+            fh.write(data)
+        print("Пропатчен: application.h (v4)")
+
+    # --- application.cc ---
+    with open(cc_path, "rb") as fh:
+        data = fh.read()
+    if b"CloseAudioChannelIfOpen" in data:
+        print("Уже пропатчен: application.cc (v4)")
+        return True
+    if APP_CC_ANCHOR not in data:
+        print(f"Якорь не найден в {cc_path} — версия прошивки не v2.6.0?")
+        return False
+    eol = b"\r\n" if b"\r\n" in data else b"\n"
+    block = APP_CC_IMPL.replace(b"\n", eol)
+    start = data.find(b"void Application::SendSkillText")
+    if start >= 0:
+        end = data.find(APP_CC_ANCHOR, start)
+        if end <= start:
+            print(f"Не удалось вырезать старый SendSkillText из {cc_path}")
+            return False
+        data = data[:start] + block + data[end:]
+    else:
+        data = data.replace(APP_CC_ANCHOR, block + APP_CC_ANCHOR)
+    if make_backup:
+        bak = cc_path + ".orig"
+        if not os.path.isfile(bak):
+            shutil.copy2(cc_path, bak)
+    with open(cc_path, "wb") as fh:
+        fh.write(data)
+    print("Пропатчен: application.cc (v4)")
     return True
 
 def main():
